@@ -6,21 +6,22 @@
 use std::f64::consts::PI;
 
 use ceros_brep::{
-    boolean_faces, brep_closest_point, cap_planar_holes_faces, connected_components,
-    curve_probe, curve_through, duplicate_edge_curves, face_intersections, face_region,
-    face_sample, fillet_solid_edges, group_shells, is_closed_solid, join_polylines,
+    boolean_faces, brep_closest_point, cap_planar_holes_faces, chamfer_solid_edges,
+    connected_components, curve_probe, curve_through, duplicate_edge_curves, face_intersections,
+    face_region, face_sample, fillet_solid_edges, group_shells, is_closed_solid, join_polylines,
     minimum_distance, naked_edges, object_distance, object_probe, offset_surface_solid,
-    outward_signs, parse_color_str, planar_faces, require_closed, split_brep_faces,
-    trim_brep_faces, trim_brep_with_plane, BooleanOp, EdgeSelector, ModelObject, NurbsCurve,
-    NurbsSurface, ObjectAttributes, ObjectProbe, PolySurface,
+    outward_signs, parse_color_str, planar_faces, project_curve_to_faces, require_closed,
+    section_faces_with_plane, shell_solid, split_brep_faces, trim_brep_faces, trim_brep_with_plane,
+    BooleanOp, EdgeSelector, FaceSelector, ModelObject, NurbsCurve, NurbsSurface, ObjectAttributes,
+    ObjectProbe, PolySurface,
 };
 use ceros_core::arc::{arc_3pt, circle_3pt, make_arc};
 use ceros_core::construct::{
     box_from_bounds, box_surfaces, cone_surfaces, cone_surfaces_between_points,
     control_point_curve, cylinder_surfaces, extrude_along, extrude_straight, extrude_to_point,
-    line_curve, loft, nurbs_surface_from_points, pipe, plane_surface, polyline_curve,
-    rectangle_curve, revolve, sphere_surface, srf_4pt, sweep1, torus_surface, LoftOptions,
-    LoftStyle, Plane,
+    helix_curve, line_curve, loft, nurbs_surface_from_points, pipe, plane_surface, polyline_curve,
+    rectangle_curve, revolve, sphere_surface, srf_4pt, sweep1, sweep2, thread_surfaces,
+    torus_surface, LoftOptions, LoftStyle, Plane,
 };
 use ceros_core::errors::{fail, fail_hint, NurbsError, NurbsResult};
 use ceros_core::fillet::{common_plane, curve_fillet_points, fillet_curves, fillet_surfaces};
@@ -521,6 +522,75 @@ fn parse_edge_selectors(v: Option<&Value>, what: &str) -> NurbsResult<Vec<EdgeSe
         _ => fail(
             "BAD_EDGE",
             format!("{what}: expected edge index, point, semantic string, or null."),
+        ),
+    }
+}
+
+fn parse_face_selectors(v: Option<&Value>, what: &str) -> NurbsResult<Vec<FaceSelector>> {
+    let Some(val) = v else {
+        return Ok(Vec::new());
+    };
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::Number(_) => {
+            let i = val.as_usize().ok_or_else(|| {
+                NurbsError::new(
+                    "BAD_FACE",
+                    format!("{what}: face index must be a non-negative integer, got {val}."),
+                )
+            })?;
+            Ok(vec![FaceSelector::Index(i)])
+        }
+        Value::Str(s) | Value::ObjectRef(s) => Ok(vec![FaceSelector::Semantic(s.clone())]),
+        Value::Map(_) => Ok(vec![FaceSelector::Point(to_point(val, what)?)]),
+        Value::List(items) => {
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            if (items.len() == 2 || items.len() == 3)
+                && items.iter().all(|x| x.as_f64().is_some())
+                && items.iter().any(|x| x.as_usize().is_none())
+            {
+                return Ok(vec![FaceSelector::Point(to_point(val, what)?)]);
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    Value::Number(_) => {
+                        let idx = item.as_usize().ok_or_else(|| {
+                            NurbsError::new(
+                                "BAD_FACE",
+                                format!(
+                                    "{what}[{i}]: face index must be a non-negative integer, got {item}."
+                                ),
+                            )
+                        })?;
+                        out.push(FaceSelector::Index(idx));
+                    }
+                    Value::Str(s) | Value::ObjectRef(s) => {
+                        out.push(FaceSelector::Semantic(s.clone()));
+                    }
+                    Value::List(_) | Value::Map(_) => {
+                        out.push(FaceSelector::Point(to_point(
+                            item,
+                            &format!("{what}[{i}]"),
+                        )?));
+                    }
+                    _ => {
+                        return fail(
+                            "BAD_FACE",
+                            format!(
+                                "{what}[{i}]: expected face index, [x, y, z] point, or semantic selector string."
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => fail(
+            "BAD_FACE",
+            format!("{what}: expected face index, [x, y, z] point, semantic string, None, or list."),
         ),
     }
 }
@@ -1030,6 +1100,124 @@ impl RsHost for Document {
                 }
                 let id = register_surface_data(self, sweep1(&rail.data, &shapes)?)?;
                 Ok(Value::List(vec![Value::ObjectRef(id)]))
+            }
+            "addsweep2" => {
+                // Support both `rs.AddSweep2([rail1, rail2], shapes, closed=False)`
+                // and `rs.AddSweep2(rail1, rail2, shapes, closed=False)`.
+                let first = ca.req(0, &["rails", "rail1"], name, "rails")?;
+                let (r1, r2, shapes_val, closed_opt) = if let Some(list) = first.as_list() {
+                    if list.len() == 2 {
+                        let c1 = get_curve(self, &list[0], "addSweep2 rails[0]")?;
+                        let c2 = get_curve(self, &list[1], "addSweep2 rails[1]")?;
+                        let sv = ca.req(1, &["shapes"], name, "shapes")?;
+                        let cl = ca.opt(2, &["closed"]);
+                        (c1, c2, sv, cl)
+                    } else if list.len() == 1 {
+                        let c1 = get_curve(self, &list[0], "addSweep2 rail1")?;
+                        let c2 = get_curve(
+                            self,
+                            ca.req(1, &["rail2"], name, "rail2")?,
+                            "addSweep2 rail2",
+                        )?;
+                        let sv = ca.req(2, &["shapes"], name, "shapes")?;
+                        let cl = ca.opt(3, &["closed"]);
+                        (c1, c2, sv, cl)
+                    } else {
+                        return fail(
+                            "BAD_RAILS",
+                            format!("addSweep2: expected exactly 2 rail curves, got {}.", list.len()),
+                        );
+                    }
+                } else {
+                    let c1 = get_curve(self, first, "addSweep2 rail1")?;
+                    let c2 = get_curve(
+                        self,
+                        ca.req(1, &["rail2"], name, "rail2")?,
+                        "addSweep2 rail2",
+                    )?;
+                    let sv = ca.req(2, &["shapes"], name, "shapes")?;
+                    let cl = ca.opt(3, &["closed"]);
+                    (c1, c2, sv, cl)
+                };
+
+                let shape_ids = resolve_object_id_list(self, shapes_val, "addSweep2 shapes")?;
+                if shape_ids.is_empty() {
+                    return fail("TOO_FEW_CURVES", "addSweep2: need at least 1 shape curve.");
+                }
+                let mut shapes = Vec::with_capacity(shape_ids.len());
+                for sid in shape_ids {
+                    match self.lookup(&sid).unwrap() {
+                        ModelObject::Curve(c) => shapes.push(c.data.clone()),
+                        other => {
+                            return fail(
+                                "NOT_A_CURVE",
+                                format!("addSweep2: expected curve shape, got {}.", other.kind()),
+                            );
+                        }
+                    }
+                }
+                let closed = closed_opt
+                    .map(|v| to_bool(v, "closed"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let id = register_surface_data(self, sweep2(&r1.data, &r2.data, &shapes, closed)?)?;
+                Ok(Value::List(vec![Value::ObjectRef(id)]))
+            }
+            "addhelix" | "addspiral" => {
+                let start = to_point(
+                    ca.req(0, &["start", "axisstart", "origin"], name, "axisStart")?,
+                    "addHelix axisStart",
+                )?;
+                let dir = to_point(
+                    ca.req(1, &["axis", "direction", "axisdir"], name, "axisDir")?,
+                    "addHelix axisDir",
+                )?;
+                let height = to_number(
+                    ca.req(2, &["height", "length"], name, "height")?,
+                    "addHelix height",
+                )?;
+                let turns = to_number(
+                    ca.req(3, &["turns"], name, "turns")?,
+                    "addHelix turns",
+                )?;
+                let r0 = to_number(
+                    ca.req(4, &["radius", "radius0"], name, "radius0")?,
+                    "addHelix radius0",
+                )?;
+                let r1 = ca
+                    .opt(5, &["radius1"])
+                    .map(|v| to_number(v, "addHelix radius1"))
+                    .transpose()?
+                    .unwrap_or(r0);
+                let data = helix_curve(start, dir, height, turns, r0, r1)?;
+                let crv = NurbsCurve::new(String::new(), data)?;
+                Ok(Value::ObjectRef(self.register(ModelObject::Curve(crv))))
+            }
+            "addthread" => {
+                let pl = to_plane(
+                    Some(ca.req(0, &["origin", "plane", "base"], name, "origin")?),
+                    "addThread origin",
+                )?;
+                let major_r = to_positive(
+                    ca.req(1, &["majorradius", "radius"], name, "majorRadius")?,
+                    "addThread majorRadius",
+                )?;
+                let pitch = to_positive(
+                    ca.req(2, &["pitch"], name, "pitch")?,
+                    "addThread pitch",
+                )?;
+                let height = to_positive(
+                    ca.req(3, &["height", "length"], name, "height")?,
+                    "addThread height",
+                )?;
+                let internal = ca
+                    .opt(4, &["internal"])
+                    .map(|v| to_bool(v, "internal"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let srfs = thread_surfaces(pl.origin, pl.z_axis, major_r, pitch, height, internal)?;
+                let id = register_surfaces_as_obj(self, srfs)?;
+                Ok(Value::ObjectRef(id))
             }
             "addpipe" => {
                 let rail = get_curve(
@@ -1844,6 +2032,126 @@ impl RsHost for Document {
                 let new_obj = ModelObject::from_faces(String::new(), filleted_faces, attrs)?;
                 let id = self.replace(&obj_id, new_obj)?;
                 Ok(Value::ObjectRef(id))
+            }
+            "chamferedges" => {
+                let (obj_id, faces, attrs) = get_faces(
+                    self,
+                    ca.req(0, &["objectid", "brep", "solid"], name, "objectId")?,
+                    "chamferEdges",
+                )?;
+                // Support both 3-arg `chamferEdges(obj, edges, distance)` and 2-arg `chamferEdges(obj, distance)`
+                let (selectors, dist) = if args.len() == 2
+                    && ca.kw(&["distance", "radius"]).is_none()
+                    && ca.kw(&["edges", "selector"]).is_none()
+                {
+                    let d = to_positive(&args[1], "chamferEdges distance")?;
+                    (vec![EdgeSelector::All], d)
+                } else {
+                    let sels =
+                        parse_edge_selectors(ca.opt(1, &["edges", "selector"]), "chamferEdges edges")?;
+                    let d = to_positive(
+                        ca.req(2, &["distance", "radius"], name, "distance")?,
+                        "chamferEdges distance",
+                    )?;
+                    (sels, d)
+                };
+                let chamfered_faces =
+                    chamfer_solid_edges(&faces, &selectors, dist, self.tolerance())?;
+                let new_obj = ModelObject::from_faces(String::new(), chamfered_faces, attrs)?;
+                let id = self.replace(&obj_id, new_obj)?;
+                Ok(Value::ObjectRef(id))
+            }
+            "shell" | "shellpolysurface" => {
+                let (obj_id, faces, attrs) = get_faces(
+                    self,
+                    ca.req(0, &["objectid", "brep", "solid"], name, "objectId")?,
+                    "shell",
+                )?;
+                // Support both 3-arg `rs.Shell(solid, open_faces, thickness)` and 2-arg `rs.Shell(solid, thickness)` (defaults open_faces to "top")
+                let (selectors, thickness) = if args.len() == 2
+                    && ca.kw(&["thickness", "distance"]).is_none()
+                    && ca.kw(&["faces", "openfaces", "face"]).is_none()
+                {
+                    let t = to_positive(&args[1], "shell thickness")?;
+                    (vec![FaceSelector::Semantic("top".to_string())], t)
+                } else {
+                    let sels = parse_face_selectors(
+                        ca.raw(1, &["faces", "openfaces", "face"]),
+                        "shell faces",
+                    )?;
+                    let t = to_positive(
+                        ca.req(2, &["thickness", "distance"], name, "thickness")?,
+                        "shell thickness",
+                    )?;
+                    (sels, t)
+                };
+                let shelled_faces = shell_solid(&faces, &selectors, thickness, self.tolerance())?;
+                let new_obj = ModelObject::from_faces(String::new(), shelled_faces, attrs)?;
+                let id = self.replace(&obj_id, new_obj)?;
+                Ok(Value::ObjectRef(id))
+            }
+            "projectcurvetosurface" => {
+                let crv_ids = resolve_object_id_list(
+                    self,
+                    ca.req(0, &["curveids", "curves", "curve"], name, "curveIds")?,
+                    "projectCurveToSurface curveIds",
+                )?;
+                let srf_ids = resolve_object_id_list(
+                    self,
+                    ca.req(1, &["surfaceids", "surfaces", "surface", "brep"], name, "surfaceIds")?,
+                    "projectCurveToSurface surfaceIds",
+                )?;
+                let dir = to_point(
+                    ca.req(2, &["direction", "projectiondirection", "dir"], name, "direction")?,
+                    "projectCurveToSurface direction",
+                )?;
+                let tol = self.tolerance();
+                let mut target_faces = Vec::new();
+                for sid in &srf_ids {
+                    target_faces.extend(self.lookup(sid).unwrap().faces()?);
+                }
+                let mut out_ids = Vec::new();
+                for cid in &crv_ids {
+                    let c = match self.lookup(cid).unwrap() {
+                        ModelObject::Curve(c) => c.clone(),
+                        other => {
+                            return fail(
+                                "NOT_A_CURVE",
+                                format!(
+                                    "projectCurveToSurface: expected curve, got {}.",
+                                    other.kind()
+                                ),
+                            );
+                        }
+                    };
+                    for mut proj_crv in project_curve_to_faces(&c.data, &target_faces, dir, tol)? {
+                        proj_crv.id.clear();
+                        out_ids.push(Value::ObjectRef(self.register(ModelObject::Curve(proj_crv))));
+                    }
+                }
+                Ok(Value::List(out_ids))
+            }
+            "sectionbrep" | "addsrfsectioncrvs" => {
+                let srf_ids = resolve_object_id_list(
+                    self,
+                    ca.req(0, &["objectid", "objectids", "brep", "surfaces"], name, "objectId")?,
+                    "sectionBrep objectId",
+                )?;
+                let pl = to_plane(
+                    Some(ca.req(1, &["plane"], name, "plane")?),
+                    "sectionBrep plane",
+                )?;
+                let tol = self.tolerance();
+                let mut target_faces = Vec::new();
+                for sid in &srf_ids {
+                    target_faces.extend(self.lookup(sid).unwrap().faces()?);
+                }
+                let mut out_ids = Vec::new();
+                for mut sec_crv in section_faces_with_plane(&target_faces, &pl, tol)? {
+                    sec_crv.id.clear();
+                    out_ids.push(Value::ObjectRef(self.register(ModelObject::Curve(sec_crv))));
+                }
+                Ok(Value::List(out_ids))
             }
 
             // ================================================================ 5. Offsets

@@ -609,6 +609,7 @@ impl Parser {
             }
             TokenKind::Ident(s) if s == "try" => self.parse_try_stmt(),
             TokenKind::Ident(s) if s == "throw" || s == "raise" => self.parse_throw_stmt(),
+            TokenKind::Ident(s) if s == "assert" => self.parse_assert_stmt(),
             TokenKind::LBrace => {
                 if self.looks_like_map_literal_at_stmt_start() {
                     self.parse_expr_or_assign_stmt()
@@ -1634,6 +1635,38 @@ impl Parser {
         self.consume_stmt_end();
         Ok(Stmt {
             kind: StmtKind::Throw(expr),
+            span,
+        })
+    }
+
+    fn parse_assert_stmt(&mut self) -> Result<Stmt, ScriptError> {
+        let span = self.advance().span; // assert
+        let cond = self.parse_expr()?;
+        let msg = if self.eat(&TokenKind::Comma) {
+            self.parse_expr()?
+        } else {
+            Expr {
+                kind: ExprKind::Str("AssertionError: assertion failed".to_string()),
+                span,
+            }
+        };
+        self.consume_stmt_end();
+        let not_cond = Expr {
+            kind: ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(cond),
+            },
+            span,
+        };
+        Ok(Stmt {
+            kind: StmtKind::If {
+                cond: not_cond,
+                then_body: vec![Stmt {
+                    kind: StmtKind::Throw(msg),
+                    span,
+                }],
+                else_body: Vec::new(),
+            },
             span,
         })
     }

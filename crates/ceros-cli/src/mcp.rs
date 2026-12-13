@@ -11,7 +11,7 @@ use ceros_brep::{StepUnit, ViewKind};
 use ceros_lang::Session;
 use serde_json::{json, Value};
 
-use crate::export_io::{resolve_output_path, write_export, ExportRequest};
+use crate::export_io::{import_file, resolve_output_path, write_export, ExportRequest};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -19,15 +19,16 @@ const MCP_INSTRUCTIONS: &str = "\
 NURBS & Trimmed B-Rep CAD modeling with Ceros. Speaks Rhino's rhinoscriptsyntax (`rs.*`) natively \
 in BOTH Python (`rs.AddLoftSrf`, kwargs, `for i in range(n):`) and JavaScript (`rs.addLoftSrf`, `const`). \
 Coordinates: right-handed Z-up `[x, y, z]`; angles are degrees; default tolerance is `0.001`.\n\
-- Curves & Freeform Surfaces: `rs.AddInterpCurve`, `rs.AddCircle`, `rs.AddArc`, `rs.AddLoftSrf`, `rs.AddRevSrf`, \
-`rs.AddSweep1`, `rs.AddPipe(rail, params, radii, cap=1)`, `rs.ExtrudeCurveStraight`, `rs.AddPlanarSrf`.\n\
-- Solids & Booleans: `rs.AddCylinder`, `rs.AddBox`, `rs.AddSphere`, `rs.AddCone`, `rs.AddTorus`, \
+- Curves & Freeform Surfaces: `rs.AddInterpCurve`, `rs.AddCircle`, `rs.AddArc`, `rs.AddHelix`, `rs.AddLoftSrf`, \
+`rs.AddRevSrf`, `rs.AddSweep1`, `rs.AddSweep2`, `rs.AddPipe(rail, params, radii, cap=1)`, `rs.ExtrudeCurveStraight`, \
+`rs.AddPlanarSrf`, `rs.ProjectCurveToSurface`, `rs.SectionBrep`.\n\
+- Solids & Booleans: `rs.AddCylinder`, `rs.AddBox`, `rs.AddSphere`, `rs.AddCone`, `rs.AddTorus`, `rs.AddThread`, \
 `rs.CapPlanarHoles`, `rs.BooleanUnion`, `rs.BooleanDifference`, `rs.BooleanIntersection`, `rs.TrimBrep`, `rs.SplitBrep`.\n\
-- Semantic Edge Fillets & Solid Offsets: `rs.FilletEdges(solid, \"top\" | \"bottom\" | \"vertical\" | \"horizontal\" | \
-\"top_rim\" | \"bottom_rim\" | \"convex\" | \"concave\" | None | index | [[x,y,z]], radius)`, \
-`rs.OffsetSurface(srf, dist, create_solid=True)`.\n\
-- Assembly & Styling: `rs.PlaceOn(moving, target, \"top\")`, `rs.ObjectDistance(a, b)`, \
-`rs.ObjectName(obj, name)`, `rs.ObjectColor(obj, \"steel\" | \"#4E7FA8\" | [r,g,b])`, `rs.ObjectMaterial(obj, metallic, roughness)`.\n\
+- Semantic Fillets, Chamfers & Shelling: `rs.FilletEdges` & `rs.ChamferEdges(solid, \"top\" | \"bottom\" | \"vertical\" | \
+\"horizontal\" | \"top_rim\" | \"bottom_rim\" | \"convex\" | \"concave\" | None | index | [[x,y,z]], radius_or_dist)`, \
+`rs.Shell(solid, \"top\" | [\"top\", \"front\"] | None, thickness)`, `rs.OffsetSurface(srf, dist, create_solid=True)`.\n\
+- Import / Export & Assembly: `import_cad` reads `.step`/`.3dm`/`.stl`/`.obj`; `export_cad` writes `.step`/`.3dm`/`.3mf`/`.glb`/`.stl`/`.obj`/`.svg`/`.png`; \
+`rs.PlaceOn(moving, target, \"top\")`, `rs.ObjectDistance(a, b)`, `rs.ObjectName`, `rs.ObjectColor`, `rs.ObjectMaterial`.\n\
 - Fast 1-Turn Agent Loop: Pass `views: [\"quad\"]`, `lint: true`, and `out: \"part.step\"` directly to `run_script` \
 to execute, audit manifold/contact status, visually inspect 4 studio views, and export CAD in a single turn. \
 Failed scripts automatically roll back `(document, variables)` to the pre-turn state.";
@@ -246,6 +247,7 @@ impl McpServer {
             "render_views" => self.tool_render_views(args),
             "draw_blueprint" => self.tool_draw_blueprint(args),
             "export_cad" => self.tool_export_cad(args),
+            "import_cad" => self.tool_import_cad(args),
             "tx" => self.tool_tx(args),
             "delete_objects" => {
                 let Some(ids) = parse_string_array(args.get("ids")) else {
@@ -452,6 +454,30 @@ impl McpServer {
         }
     }
 
+    fn tool_import_cad(&mut self, args: &Value) -> Value {
+        let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+            return tool_error("Missing required string argument `path`.");
+        };
+        let format_override = args.get("format").and_then(Value::as_str);
+        if args.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+            self.session.reset();
+        }
+        let path = resolve_output_path(raw_path);
+        match import_file(&mut self.session.doc, &path, format_override) {
+            Ok(summary) => tool_json(
+                &json!({
+                    "path": summary.path,
+                    "format": summary.format,
+                    "imported": summary.imported,
+                    "active_objects": self.session.doc.all_objects().len(),
+                    "warnings": summary.warnings,
+                }),
+                false,
+            ),
+            Err(e) => tool_error(e.to_string()),
+        }
+    }
+
     fn tool_tx(&mut self, args: &Value) -> Value {
         let Some(action) = args.get("action").and_then(Value::as_str) else {
             return tool_error(
@@ -600,8 +626,8 @@ fn tool_definitions() -> Value {
                     },
                     "width": { "type": "integer", "minimum": 64, "maximum": 2048, "description": "Render width in px (default 960)." },
                     "height": { "type": "integer", "minimum": 64, "maximum": 2048, "description": "Render height in px (default 720)." },
-                    "out": { "type": "string", "description": "Optional output file path (.step, .glb, .stl, .obj, .svg, .png, .brep.json)." },
-                    "unit": { "type": "string", "enum": ["mm", "cm", "m", "inch"], "description": "Length unit for STEP/GLB export (default mm)." }
+                    "out": { "type": "string", "description": "Optional output file path (.step, .3dm, .3mf, .glb, .stl, .obj, .svg, .png, .brep.json)." },
+                    "unit": { "type": "string", "enum": ["mm", "cm", "m", "inch"], "description": "Length unit for STEP/3DM/3MF/GLB export (default mm)." }
                 },
                 "required": ["code"]
             }
@@ -676,16 +702,30 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_cad",
-            "title": "Export STEP / GLB / STL / OBJ / SVG / PNG",
-            "description": "Export the current CAD document (or selected objects) to AP214 `.step`, PBR `.glb`, binary `.stl`, Wavefront `.obj`, blueprint `.svg`, Studio `.png`, or openNURBS `.brep.json`.",
+            "title": "Export STEP / 3DM / 3MF / GLB / STL / OBJ / SVG / PNG",
+            "description": "Export the current CAD document (or selected objects) to AP214 `.step`, Rhino `.3dm`, multi-color `.3mf`, PBR `.glb`, binary `.stl`, Wavefront `.obj`, blueprint `.svg`, Studio `.png`, or openNURBS `.brep.json`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Output file path, e.g. \"part.step\" or \"part.glb\"." },
-                    "format": { "type": "string", "enum": ["step", "glb", "stl", "obj", "svg", "png", "onbrep"] },
+                    "path": { "type": "string", "description": "Output file path, e.g. \"part.step\", \"part.3dm\", \"part.3mf\", or \"part.glb\"." },
+                    "format": { "type": "string", "enum": ["step", "3dm", "3mf", "glb", "stl", "obj", "svg", "png", "onbrep"] },
                     "unit": { "type": "string", "enum": ["mm", "cm", "m", "inch"], "description": "Default mm." },
                     "title": { "type": "string" },
                     "ids": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "import_cad",
+            "title": "Import STEP / 3DM / STL / OBJ into scene",
+            "description": "Import an existing ISO 10303-21 `.step`/`.stp`, Rhino `.3dm`, `.stl`, or `.obj` file into the active CAD session so subsequent `run_script`, `inspect_object`, `lint_scene`, `render_views`, or `export_cad` calls can modify, inspect, or convert it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Input file path (.step, .stp, .3dm, .stl, .obj)." },
+                    "format": { "type": "string", "enum": ["step", "3dm", "stl", "obj"] },
+                    "reset": { "type": "boolean", "description": "Clear document before importing (default false)." }
                 },
                 "required": ["path"]
             }

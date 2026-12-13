@@ -7,10 +7,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ceros_core::curve::CurveData;
-use ceros_core::vec::Vec3;
+use ceros_core::basis::{basis_funs, find_span};
+use ceros_core::curve::{curve_derivs, curve_point, CurveData};
+use ceros_core::interp::{averaged_knots, interpolate_points, solve_linear_system};
+use ceros_core::vec::{add, dot, from_homogeneous, length, normalize, scale, sub, to_homogeneous, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::brep::{connected_component_indices, is_closed_solid, outward_signs};
@@ -200,6 +203,13 @@ impl Part21 {
 }
 
 /// Format current UTC wall clock as `'YYYY-MM-DDTHH:MM:SS'` using pure `std` civil-from-days math.
+#[cfg(target_arch = "wasm32")]
+fn iso8601_utc_now() -> String {
+    "2026-01-01T00:00:00".to_string()
+}
+
+/// Format current UTC wall clock as `'YYYY-MM-DDTHH:MM:SS'` using pure `std` civil-from-days math.
+#[cfg(not(target_arch = "wasm32"))]
 fn iso8601_utc_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -244,19 +254,505 @@ fn knots_and_mults(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (k, m)
 }
 
+/// Piegl & Tiller A9.2 — clamped cubic B-spline global interpolation through `q_pts` at `u_params`
+/// (`0 = u_0 < ... < u_{k-1} = 1`) with prescribed end derivative vectors `d0` and `d1`.
+fn interpolate_cubic_with_end_derivs(
+    q_pts: &[Vec3],
+    u_params: &[f64],
+    d0: Vec3,
+    d1: Vec3,
+) -> Option<CurveData> {
+    let k = q_pts.len();
+    if k < 3 {
+        return None;
+    }
+    // `k + 2` control points, knot vector `[0,0,0,0, u_1, ..., u_{k-2}, 1,1,1,1]` of length `k + 6`.
+    let n_ctrl = k + 2;
+    let mut knots = Vec::with_capacity(n_ctrl + 4);
+    knots.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+    knots.extend_from_slice(&u_params[1..(k - 1)]);
+    knots.extend_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+
+    let p0 = q_pts[0];
+    let p1 = add(p0, scale(d0, knots[4] / 3.0));
+    let pk1 = q_pts[k - 1];
+    let pk = sub(pk1, scale(d1, (1.0 - knots[k + 1]) / 3.0));
+
+    let m = k - 2;
+    if m == 0 {
+        return Some(CurveData {
+            degree: 3,
+            knots,
+            cv: vec![
+                to_homogeneous(p0, 1.0),
+                to_homogeneous(p1, 1.0),
+                to_homogeneous(pk, 1.0),
+                to_homogeneous(pk1, 1.0),
+            ],
+        });
+    }
+
+    let mut mat = vec![vec![0.0; m]; m];
+    let mut rhs = vec![vec![0.0; 3]; m];
+    for row in 0..m {
+        let u = u_params[row + 1];
+        let span = find_span(n_ctrl - 1, 3, u, &knots);
+        let bf = basis_funs(span, u, 3, &knots);
+        let mut r = [q_pts[row + 1][0], q_pts[row + 1][1], q_pts[row + 1][2]];
+        for local in 0..=3 {
+            let ctrl_idx = span - 3 + local;
+            let w = bf[local];
+            if ctrl_idx == 0 {
+                for c in 0..3 {
+                    r[c] -= w * p0[c];
+                }
+            } else if ctrl_idx == 1 {
+                for c in 0..3 {
+                    r[c] -= w * p1[c];
+                }
+            } else if ctrl_idx == k {
+                for c in 0..3 {
+                    r[c] -= w * pk[c];
+                }
+            } else if ctrl_idx == k + 1 {
+                for c in 0..3 {
+                    r[c] -= w * pk1[c];
+                }
+            } else {
+                mat[row][ctrl_idx - 2] = w;
+            }
+        }
+        rhs[row] = vec![r[0], r[1], r[2]];
+    }
+
+    let solved = solve_linear_system(&mat, &rhs).ok()?;
+    let mut cv = Vec::with_capacity(n_ctrl);
+    cv.push(to_homogeneous(p0, 1.0));
+    cv.push(to_homogeneous(p1, 1.0));
+    for s in solved {
+        cv.push(to_homogeneous([s[0], s[1], s[2]], 1.0));
+    }
+    cv.push(to_homogeneous(pk, 1.0));
+    cv.push(to_homogeneous(pk1, 1.0));
+
+    Some(CurveData {
+        degree: 3,
+        knots,
+        cv,
+    })
+}
+
+/// Ramer–Douglas–Peucker simplification of `pts` within perpendicular tolerance `eps`,
+/// always preserving exact first and last points.
+fn rdp_simplify_indices(pts: &[Vec3], eps: f64) -> Vec<usize> {
+    let n = pts.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let eps2 = eps * eps;
+    let mut stack = vec![(0usize, n - 1)];
+
+    while let Some((a_idx, b_idx)) = stack.pop() {
+        if b_idx <= a_idx + 1 {
+            continue;
+        }
+        let a = pts[a_idx];
+        let b = pts[b_idx];
+        let ab = sub(b, a);
+        let ab2 = dot(ab, ab);
+        let mut max_d2 = -1.0_f64;
+        let mut split = a_idx;
+        for (i, &p) in pts.iter().enumerate().take(b_idx).skip(a_idx + 1) {
+            let t = if ab2 > 1e-30 {
+                (dot(sub(p, a), ab) / ab2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let foot = add(a, scale(ab, t));
+            let d = sub(p, foot);
+            let d2 = dot(d, d);
+            if d2 > max_d2 {
+                max_d2 = d2;
+                split = i;
+            }
+        }
+        if max_d2 > eps2 && split > a_idx && split < b_idx {
+            keep[split] = true;
+            stack.push((a_idx, split));
+            stack.push((split, b_idx));
+        }
+    }
+
+    keep.into_iter()
+        .enumerate()
+        .filter_map(|(i, k)| if k { Some(i) } else { None })
+        .collect()
+}
+
+/// Compress a dense non-rational degree-1 [`OnCurve`] (`dim == 2` or `3`) into either:
+/// 1. A 2-point degree-1 line segment when all intermediate vertices lie within `collinear_tol`,
+/// 2. A clamped degree-3 B-spline (`k` in `8, 16, 32, 64` with `k + 4 < cv.len()`) within `cubic_tol`
+///    at every original vertex and segment midpoint, preserving bit-exact start/end CVs, or
+/// 3. A Ramer–Douglas–Peucker decimated degree-1 polyline within `collinear_tol` when creases prevent
+///    single-span $C^2$ cubic fitting.
+fn compress_on_curve(c: &OnCurve, collinear_tol: f64, cubic_tol: f64) -> OnCurve {
+    if c.rational || c.degree != 1 || c.cv.len() <= 2 || (c.dim != 2 && c.dim != 3) {
+        return c.clone();
+    }
+    let n = c.cv.len();
+    let t0 = *c.knots.first().unwrap_or(&0.0);
+    let t1 = *c.knots.last().unwrap_or(&1.0);
+    if !(t1 > t0 + 1e-14) {
+        return c.clone();
+    }
+
+    let pts3: Vec<Vec3> = if c.dim == 2 {
+        c.cv.iter().map(|v| [v[0], v[1], 0.0]).collect()
+    } else {
+        c.cv.iter().map(|v| [v[0], v[1], v[2]]).collect()
+    };
+
+    // 1. Collinear segment compression -> 2-point degree-1 B-spline.
+    let a = pts3[0];
+    let b = pts3[n - 1];
+    let ab = sub(b, a);
+    let ab2 = dot(ab, ab);
+    if ab2 > collinear_tol * collinear_tol {
+        let ab_len = ab2.sqrt();
+        let mut prev_proj = 0.0_f64;
+        let mut all_collinear = true;
+        for &p in &pts3[1..(n - 1)] {
+            let ap = sub(p, a);
+            let proj = dot(ap, ab) / ab_len;
+            if proj + collinear_tol < prev_proj
+                || proj < -collinear_tol
+                || proj > ab_len + collinear_tol
+            {
+                all_collinear = false;
+                break;
+            }
+            prev_proj = prev_proj.max(proj);
+            let t_seg = (proj / ab_len).clamp(0.0, 1.0);
+            let foot = add(a, scale(ab, t_seg));
+            if length(sub(p, foot)) > collinear_tol {
+                all_collinear = false;
+                break;
+            }
+        }
+        if all_collinear {
+            return OnCurve {
+                dim: c.dim,
+                rational: false,
+                degree: 1,
+                knots: vec![t0, t0, t1, t1],
+                cv: vec![c.cv[0].clone(), c.cv[n - 1].clone()],
+            };
+        }
+    }
+
+    let mut acc = Vec::with_capacity(n);
+    acc.push(0.0);
+    for i in 1..n {
+        acc.push(acc[i - 1] + length(sub(pts3[i], pts3[i - 1])));
+    }
+    let total_len = acc[n - 1];
+    if !(total_len > 1e-12) {
+        return c.clone();
+    }
+
+    // 2. Adaptive clamped cubic B-spline fit (`k = 8, 16, 32, 64` while `k + 4 < n`).
+    if n >= 6 {
+        let sample_at_arc = |s: f64| -> Vec3 {
+            if s <= 0.0 {
+                return pts3[0];
+            }
+            if s >= total_len {
+                return pts3[n - 1];
+            }
+            let hi = acc.partition_point(|&x| x < s).clamp(1, n - 1);
+            let lo = hi - 1;
+            let seg = acc[hi] - acc[lo];
+            let f = if seg > 1e-18 {
+                ((s - acc[lo]) / seg).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            add(pts3[lo], scale(sub(pts3[hi], pts3[lo]), f))
+        };
+
+        let is_closed_loop = length(sub(pts3[0], pts3[n - 1])) <= cubic_tol * 0.5 && n >= 8;
+
+        // Estimate end derivative vectors `d0` (at u = 0) and `d1` (at u = 1) using actual
+        // polyline vertices separated by at least `h_tan` (avoiding both micro-duplicates and chord sagitta).
+        let h_tan = (total_len * 0.01).max(1e-9);
+        let i_fwd1 = (1..n)
+            .find(|&i| acc[i] >= h_tan)
+            .unwrap_or(1)
+            .min(n - 1);
+        let i_fwd2 = ((i_fwd1 + 1)..n)
+            .find(|&i| acc[i] >= acc[i_fwd1] + h_tan)
+            .unwrap_or((i_fwd1 + 1).min(n - 1));
+        let i_bwd1 = (0..(n - 1))
+            .rev()
+            .find(|&i| total_len - acc[i] >= h_tan)
+            .unwrap_or(n - 2);
+        let i_bwd2 = (0..i_bwd1)
+            .rev()
+            .find(|&i| acc[i_bwd1] - acc[i] >= h_tan)
+            .unwrap_or(0);
+
+        let three_pt_tan_at_0 = |p0: Vec3, p1: Vec3, s1: f64, p2: Vec3, s2: f64| -> Vec3 {
+            if s1 > 1e-12 && s2 > s1 + 1e-12 {
+                let w1 = s2 / (s1 * (s2 - s1));
+                let w2 = -s1 / (s2 * (s2 - s1));
+                let raw = add(scale(sub(p1, p0), w1), scale(sub(p2, p0), w2));
+                let d = normalize(raw);
+                if length(d) > 0.5 {
+                    return scale(d, total_len);
+                }
+            }
+            scale(normalize(sub(p1, p0)), total_len)
+        };
+
+        let (end_tan_start, end_tan_end) = if is_closed_loop {
+            let s_f = acc[i_fwd1].max(1e-12);
+            let s_b = (total_len - acc[i_bwd1]).max(1e-12);
+            // Weighted centered difference across the closed seam `pts3[0] == pts3[n - 1]`.
+            let raw = add(
+                scale(sub(pts3[i_fwd1], pts3[0]), s_b / (s_f * (s_f + s_b))),
+                scale(sub(pts3[n - 1], pts3[i_bwd1]), s_f / (s_b * (s_f + s_b))),
+            );
+            let dir = normalize(raw);
+            let v = if length(dir) > 0.5 {
+                scale(dir, total_len)
+            } else {
+                scale(normalize(sub(pts3[i_fwd1], pts3[i_bwd1])), total_len)
+            };
+            (v, v)
+        } else {
+            let v_start = three_pt_tan_at_0(
+                pts3[0],
+                pts3[i_fwd1],
+                acc[i_fwd1],
+                pts3[i_fwd2],
+                acc[i_fwd2],
+            );
+            let neg_end = three_pt_tan_at_0(
+                pts3[n - 1],
+                pts3[i_bwd1],
+                total_len - acc[i_bwd1],
+                pts3[i_bwd2],
+                total_len - acc[i_bwd2],
+            );
+            (v_start, scale(neg_end, -1.0))
+        };
+
+        for k in [5usize, 8, 12, 16, 24, 32, 48, 64] {
+            if k + 4 >= n {
+                break;
+            }
+            if is_closed_loop && k < 8 {
+                continue;
+            }
+
+            // Pick `k` strictly increasing vertex indices closest to uniform arc-length stations
+            // so all interpolation nodes lie on exact surface points (never inset on chord midpoints!).
+            let denom = (k - 1) as f64;
+            let mut chosen_idx = Vec::with_capacity(k);
+            chosen_idx.push(0usize);
+            for j in 1..(k - 1) {
+                let target_s = total_len * ((j as f64) / denom);
+                let hi = acc.partition_point(|&x| x < target_s).clamp(1, n - 2);
+                let lo = hi - 1;
+                let mut pick = if (acc[hi] - target_s) < (target_s - acc[lo]) {
+                    hi
+                } else {
+                    lo
+                };
+                let min_allowed = *chosen_idx.last().unwrap() + 1;
+                let max_allowed = n - 1 - (k - 1 - j);
+                if min_allowed > max_allowed {
+                    break;
+                }
+                pick = pick.clamp(min_allowed, max_allowed);
+                chosen_idx.push(pick);
+            }
+            chosen_idx.push(n - 1);
+            if chosen_idx.len() != k {
+                continue;
+            }
+            if chosen_idx
+                .windows(2)
+                .any(|w| acc[w[1]] - acc[w[0]] <= 1e-12 * total_len)
+            {
+                continue;
+            }
+
+            let sample_pts: Vec<Vec3> = chosen_idx.iter().map(|&idx| pts3[idx]).collect();
+            let mut u_params: Vec<f64> =
+                chosen_idx.iter().map(|&idx| acc[idx] / total_len).collect();
+            u_params[0] = 0.0;
+            u_params[k - 1] = 1.0;
+
+            let cand_opt: Option<CurveData> = if let Some(clamped_end) =
+                interpolate_cubic_with_end_derivs(&sample_pts, &u_params, end_tan_start, end_tan_end)
+            {
+                if clamped_end.cv.len() + 4 < n {
+                    Some(clamped_end)
+                } else {
+                    None
+                }
+            } else {
+                let unit_knots = averaged_knots(&u_params, 3);
+                if let Ok(mut cv_pts) = interpolate_points(&sample_pts, 3, &u_params, &unit_knots) {
+                    cv_pts[0] = pts3[0];
+                    cv_pts[k - 1] = pts3[n - 1];
+                    Some(CurveData {
+                        degree: 3,
+                        knots: unit_knots,
+                        cv: cv_pts.iter().map(|&p| to_homogeneous(p, 1.0)).collect(),
+                    })
+                } else {
+                    None
+                }
+            };
+
+            let Some(cand) = cand_opt else {
+                continue;
+            };
+
+            let within_tol = |q: Vec3, u_init: f64| -> bool {
+                let mut u = u_init.clamp(0.0, 1.0);
+                if length(sub(q, curve_point(&cand, u))) <= cubic_tol {
+                    return true;
+                }
+                for _ in 0..4 {
+                    let d = curve_derivs(&cand, u, 2);
+                    let diff = sub(d[0], q);
+                    if length(diff) <= cubic_tol {
+                        return true;
+                    }
+                    let num = dot(diff, d[1]);
+                    let den = dot(d[1], d[1]) + dot(diff, d[2]);
+                    if den <= 1e-24 {
+                        break;
+                    }
+                    let next_u = u - num / den;
+                    u = if is_closed_loop {
+                        next_u.rem_euclid(1.0)
+                    } else {
+                        next_u.clamp(0.0, 1.0)
+                    };
+                }
+                length(sub(q, curve_point(&cand, u))) <= cubic_tol
+            };
+
+            let mut ok = true;
+            for i in 0..n {
+                if !within_tol(pts3[i], acc[i] / total_len) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                // Guard against spline oscillation between sample points (allowing up to input chord sagitta).
+                let mid_guard = cubic_tol * 2.5;
+                for j in 0..(k - 1) {
+                    let u_mid = (j as f64 + 0.5) / denom;
+                    let c_pt = curve_point(&cand, u_mid);
+                    let poly_pt = sample_at_arc(total_len * u_mid);
+                    if length(sub(c_pt, poly_pt)) > mid_guard {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if ok {
+                let span_t = t1 - t0;
+                let mapped_knots: Vec<f64> =
+                    cand.knots.into_iter().map(|u| t0 + span_t * u).collect();
+                let mut out_cv: Vec<Vec<f64>> = if c.dim == 2 {
+                    cand.cv
+                        .into_iter()
+                        .map(|h| {
+                            let p = from_homogeneous(h);
+                            vec![p[0], p[1]]
+                        })
+                        .collect()
+                } else {
+                    cand.cv
+                        .into_iter()
+                        .map(|h| {
+                            let p = from_homogeneous(h);
+                            vec![p[0], p[1], p[2]]
+                        })
+                        .collect()
+                };
+                out_cv[0] = c.cv[0].clone();
+                let last_out = out_cv.len() - 1;
+                out_cv[last_out] = c.cv[n - 1].clone();
+                return OnCurve {
+                    dim: c.dim,
+                    rational: false,
+                    degree: 3,
+                    knots: mapped_knots,
+                    cv: out_cv,
+                };
+            }
+        }
+    }
+
+    // 3. Fallback: Ramer–Douglas–Peucker polyline decimation within `cubic_tol * 0.5`
+    //    (collapses straight+curved mixed runs that cannot be fit by a single C2 spline).
+    let rdp_eps = collinear_tol.max(cubic_tol * 0.5);
+    let kept = rdp_simplify_indices(&pts3, rdp_eps);
+    if kept.len() >= 2 && kept.len() + 2 < n {
+        let span_t = t1 - t0;
+        let mut knots = Vec::with_capacity(kept.len() + 2);
+        knots.push(t0);
+        for (idx_pos, &orig_i) in kept.iter().enumerate() {
+            let tk = if idx_pos == 0 {
+                t0
+            } else if idx_pos + 1 == kept.len() {
+                t1
+            } else {
+                t0 + span_t * (acc[orig_i] / total_len)
+            };
+            knots.push(tk);
+        }
+        knots.push(t1);
+        let cv: Vec<Vec<f64>> = kept.into_iter().map(|i| c.cv[i].clone()).collect();
+        return OnCurve {
+            dim: c.dim,
+            rational: false,
+            degree: 1,
+            knots,
+            cv,
+        };
+    }
+
+    c.clone()
+}
+
 struct Geometry {
     points: HashMap<String, String>,
     ctx2d: String,
+    tol: f64,
 }
 
 impl Geometry {
-    fn new(w: &mut Part21) -> Self {
+    fn new(w: &mut Part21, tol: f64) -> Self {
         let ctx2d = w.add(
             "(GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''))",
         );
         Self {
             points: HashMap::new(),
             ctx2d,
+            tol,
         }
     }
 
@@ -332,6 +828,15 @@ impl Geometry {
     }
 
     fn on_curve(&mut self, w: &mut Part21, c: &OnCurve) -> Result<String, String> {
+        let compact = if c.dim == 3 {
+            compress_on_curve(c, self.tol * 0.25, self.tol * 0.5)
+        } else {
+            compress_on_curve(c, 1e-7, 1e-4)
+        };
+        self.emit_on_curve_raw(w, &compact)
+    }
+
+    fn emit_on_curve_raw(&mut self, w: &mut Part21, c: &OnCurve) -> Result<String, String> {
         let dim = c.dim as usize;
         let pts: Vec<Vec<f64>> = if c.rational {
             c.cv.iter()
@@ -400,6 +905,7 @@ impl Geometry {
         &mut self,
         w: &mut Part21,
         surface_id: &str,
+        on_srf: &OnSurface,
         c: &OnCurve,
         reversed: bool,
     ) -> Result<String, String> {
@@ -422,7 +928,19 @@ impl Geometry {
         } else {
             c
         };
-        let c2_id = self.on_curve(w, curve_ref)?;
+        let du = (on_srf.knots_u.last().copied().unwrap_or(1.0)
+            - on_srf.knots_u.first().copied().unwrap_or(0.0))
+        .abs();
+        let dv = (on_srf.knots_v.last().copied().unwrap_or(1.0)
+            - on_srf.knots_v.first().copied().unwrap_or(0.0))
+        .abs();
+        let domain_span = du.hypot(dv).max(1e-6);
+        let compact = compress_on_curve(
+            curve_ref,
+            1e-7 * domain_span,
+            1e-4 * domain_span.max(1.0),
+        );
+        let c2_id = self.emit_on_curve_raw(w, &compact)?;
         let rep = w.add(format!(
             "DEFINITIONAL_REPRESENTATION('',({c2_id}),{})",
             self.ctx2d
@@ -501,8 +1019,10 @@ fn write_faces(
             if t.trim_type != TrimType::Seam {
                 all_seam = false;
             }
-            let srf_id = &surface_ids[brep.loops[t.loop_idx].face];
-            pcurves.push(g.pcurve(w, srf_id, &brep.c2[t.c2], t.rev3d)?);
+            let face_idx = brep.loops[t.loop_idx].face;
+            let srf_id = &surface_ids[face_idx];
+            let on_srf = &brep.surfaces[brep.faces[face_idx].surface];
+            pcurves.push(g.pcurve(w, srf_id, on_srf, &brep.c2[t.c2], t.rev3d)?);
         }
         let geom = if !pcurves.is_empty() {
             let kind = if all_seam {
@@ -748,7 +1268,7 @@ pub fn export_step(objects: &[ModelObject], opts: &ExportStepOptions) -> (String
          REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))"
     ));
 
-    let mut g = Geometry::new(&mut w);
+    let mut g = Geometry::new(&mut w, tol);
     let origin = g.point(&mut w, &[0.0, 0.0, 0.0]).unwrap();
     let dir_z = g.direction(&mut w, [0.0, 0.0, 1.0]).unwrap();
     let dir_x = g.direction(&mut w, [1.0, 0.0, 0.0]).unwrap();

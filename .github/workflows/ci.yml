@@ -23,8 +23,18 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace --exclude ceros-wasm
+        run: cargo test --workspace
       - name: Check WebAssembly target (ceros-wasm)
         run: cargo check -p ceros-wasm --target wasm32-unknown-unknown
+      - name: Setup Node.js (Ubuntu WASM SDK/CLI/MCP verification)
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test Universal WASM & Node CLI/MCP (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          node npm/scripts/build.mjs
+          node npm/test.mjs
       - name: CLI smoke test
         run: cargo run -p ceros-cli -- spec

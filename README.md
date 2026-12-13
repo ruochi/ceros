@@ -1,17 +1,21 @@
 # Ceros
 
-**A ~2.0 MB native / ~1.8 MB WASM pure-Rust rational NURBS & Trimmed B-Rep CAD engine built for AI agents — CLI, WASM, and stdio MCP server.**
+**A ~2.2 MB native / ~750 KB gzipped WASM pure-Rust rational NURBS & Trimmed B-Rep CAD engine built for AI agents — CLI, Universal WebAssembly, Browser CAD Studio, and stdio MCP server.**
 
-Ceros brings true double-precision **rational NURBS curves, `G2` freeform surfaces, trimmed B-Rep booleans, semantic rolling-ball edge fillets, Gauss-integrated mass properties, deterministic assembly contact linting, and zero-GPU Studio `.png` / 4-view blueprint `.svg` / ISO 10303-21 `.step` / `.glb` / `.stl` / `.obj` export** into a single self-contained pure-Rust binary—speaking Rhino's **`rhinoscriptsyntax` (`rs.*`)** natively in **both Python and JavaScript** with zero C/C++ dependencies and zero GPU required.
+[**Live WebAssembly CAD Playground →**](https://ruochi.github.io/ceros/) · [**Releases (macOS / Linux / Windows / WASM)**](https://github.com/ruochi/ceros/releases) · [**Agent Skill (`SKILL.md`)**](SKILL.md) · [**`rhinoscriptsyntax` Compatibility (`docs/RHINO_DIFF.md`)**](docs/RHINO_DIFF.md) · [**Roadmap (`ROADMAP.md`)**](ROADMAP.md)
 
-| Capability | Desktop Rhino / OpenCASCADE (`pythonocc`) | Polyhedral Mesh CSG (`bpy` / Mesh DSLs) | **Ceros** |
+Ceros brings true double-precision **rational NURBS curves, `G2` freeform surfaces, trimmed B-Rep booleans, multi-face solid shelling (`rs.Shell`), semantic rolling-ball fillets & chamfers (`rs.FilletEdges`, `rs.ChamferEdges`), two-rail sweeps (`rs.AddSweep2`), watertight ISO-metric helical threads (`rs.AddThread`), Gauss-integrated mass properties, deterministic assembly contact linting, bidirectional `.step` / `.3dm` / `.stl` / `.obj` CAD I/O, and `.3mf` / `.glb` / 4-view `.svg` / Studio `.png` export** into a single self-contained pure-Rust binary—speaking Rhino's **`rhinoscriptsyntax` (`rs.*`)** natively in **both Python and JavaScript** with zero C/C++ dependencies and zero GPU required.
+
+| Capability | Desktop Rhino / OpenCASCADE (`pythonocc`) | Polyhedral Mesh CSG (`bpy` / Mesh DSLs) | **Ceros (`v0.2.0`)** |
 | :--- | :--- | :--- | :--- |
-| **Geometry Kernel** | Exact rational NURBS & Trimmed B-Rep | Faceted polygon / triangle meshes | **Exact rational NURBS & Trimmed B-Rep (`f64`)** |
-| **Freeform `.step` Export** | Exact `B_SPLINE_SURFACE_WITH_KNOTS` | Planar facets or analytic primitives only | **Exact rational `B_SPLINE_SURFACE_WITH_KNOTS` (AP214)** |
-| **Agent Scripting Language** | `rhinoscriptsyntax` / verbose C++ wrappers | Verbose `bpy` or custom bespoke DSL | **Zero-shot `rhinoscriptsyntax` (`rs.*`) in Python & JS** |
-| **Install / Binary Footprint** | ~180 MB (`OCCT`) – 4+ GB (`Rhino`) | ~1.8 MB (custom Rust) – 950 MB (`Blender`) | **~2.0 MB native binary · ~1.8 MB `.wasm`** |
-| **Runtime & GPU Dependency** | Python / C++ / Desktop license | Headless CPU or OpenGL | **Zero runtime deps · Zero GPU (2× SSAA CPU Studio)** |
+| **Geometry Kernel** | Exact rational NURBS & Trimmed B-Rep | Faceted polygon / triangle meshes | **Exact rational NURBS & Trimmed B-Rep (`f64` + `TriBvh`)** |
+| **CAD Import & Export** | `.step`, `.3dm`, `.iges`, meshes | Mesh `.glb` / `.stl` / `.obj` (faceted `.step`) | **Bidirectional `.step` (AP214), `.3dm` (openNURBS), `.stl`, `.obj` + `.3mf`, `.glb`, `.svg`, `.png`** |
+| **Agent Scripting Language** | `rhinoscriptsyntax` / verbose C++ wrappers | Verbose `bpy` or custom bespoke DSL | **Zero-shot `rhinoscriptsyntax` (`rs.*`) in Python & JS (~110 fns)** |
+| **Install / Binary Footprint** | ~180 MB (`OCCT`) – 4+ GB (`Rhino`) | ~1.8 MB (custom Rust) – 950 MB (`Blender`) | **~2.2 MB native binary · ~750 KB gzipped `.wasm` (`npx`)** |
+| **Runtime & GPU Dependency** | Python / C++ / Desktop license | Headless CPU or OpenGL | **Zero runtime deps · Zero GPU (2× SSAA CPU Studio + Browser Studio)** |
 | **License** | Commercial / LGPL | GPL-3.0 | **MIT** |
+
+---
 
 ## Zero-GPU Studio Showcase
 
@@ -20,90 +24,121 @@ Ceros brings true double-precision **rational NURBS curves, `G2` freeform surfac
 | ![Machined Flange](docs/assets/flange_quad.png) | ![Mug Assembly](docs/assets/mug_quad.png) | ![Ceramic Vase](docs/assets/vase_quad.png) |
 | B-Rep booleans + semantic `rs.filletEdges(body, "top_rim", 1.8)` | Pipe handle union + `rs.PlaceOn` + `CONTACT` lint | Cubic NURBS revolve + `rs.OffsetSurface(..., create_solid=True)` |
 
----
-
-## Features
-
-- **Zero-Shot Bilingual `rhinoscriptsyntax` (`rs.*`)**: LLMs already know `rhinoscriptsyntax` from pretraining. Both Rhino Python (`import rhinoscriptsyntax as rs`, `rs.AddLoftSrf`, `for i in range(n):`, keyword args) and JavaScript/TypeScript (`const s = rs.addLoftSrf(...)`, `Math.PI`) execute directly inside Ceros's zero-dependency interpreter (`~100` `rs.*` functions; `PascalCase`, `camelCase`, and `snake_case` all work).
-- **True Rational NURBS & Trimmed B-Rep Kernel (`ceros-core` + `ceros-brep`)**:
-  - Exact conics & quadrics (circles, arcs, ellipses, spheres, cylinders, cones, tori), global interpolation, `AddLoftSrf`, `AddRevSrf`, `AddSweep1` (RMF), mitered `AddPipe`, extrusions with automatic Rhino-style `CreaseSplitting`, and nested planar regions (`AddPlanarSrf`).
-  - Marching surface–surface intersection (SSI), trimmed B-Rep `BooleanUnion` / `BooleanDifference` / `BooleanIntersection` (including coplanar faces and hollow internal voids), `SplitBrep`, `TrimBrep`, `CapPlanarHoles`, and `JoinSurfaces`.
-  - Direct face-surgery rolling-ball solid edge fillets (`rs.FilletEdges`) supporting **semantic edge selectors** (`"top"`, `"bottom"`, `"vertical"`, `"horizontal"`, `"top_rim"`, `"bottom_rim"`, `"convex"`, `"concave"`, `"top+convex"`), edge indices, or 3D proximity points—no fragile topology index guessing.
-  - Planar curve offsets (with swallowtail self-intersection pruning) and thickened freeform solid offsets (`rs.OffsetSurface(..., create_solid=True)`).
-  - Gauss–Legendre & Dunavant quadrature area, volume, centroids (with error bounds), principal curvatures, closest-point, and pairwise clearance (`rs.ObjectDistance`).
-- **Transactional Safety & Deterministic Assembly Lint**:
-  - Copy-on-write session snapshots (`checkpoint`, `rollback`, `undo`, `reset`) with **automatic atomic rollback** on script or B-Rep topology errors—failed turns never leave broken geometry in the scene.
-  - Relational assembly placement (`rs.PlaceOn(part, base, "top")`, `rs.AlignObjects`) paired with `ceros lint`, auditing `CLOSED_SOLID` vs `OPEN_SHELL` / `DEGENERATE` and classifying pairwise multi-part relations into `CONTACT`, `INTERSECTING` (penetration error), `NEAR_GAP` (floating part warning), or `DISJOINT`.
-- **Zero-GPU Studio Visuals, Engineering Blueprints & CAD Exports**:
-  - Multi-view (`quad`, `perspective`, `top`, `front`, `right`, `iso`) 2×2 supersampled GGX + SSAO + soft-shadow Studio `.png` renderer with non-seam B-Rep feature edges.
-  - 4-view (`TOP`, `ISO`, `FRONT`, `RIGHT`) hidden-line-removed vector `.svg` engineering blueprints (`ceros draw`) with solid visible outlines, dashed hidden structure, and automatic dimension callouts.
+| Shelled & Chamfered Enclosure ([`examples/enclosure_shell.py`](examples/enclosure_shell.py)) | ISO Metric M12 Threaded Stud ([`examples/threaded_stud.py`](examples/threaded_stud.py)) |
+| :---: | :---: |
+| ![Shelled Enclosure](docs/assets/enclosure_quad.png) | ![ISO Metric Threaded Stud](docs/assets/threaded_stud_quad.png) |
+| `rs.ChamferEdges(box, "vertical", 3.5)` + `rs.Shell(box, "top", 2.5)` | Watertight closed solid `rs.AddThread([0, 0, 7], 6.0, 1.75, 16.0)` + `CONTACT` hex base |
 
 ---
 
-## Export & Visual Format Matrix
+## What's New in `v0.2.0`
 
-| Format | Flag / Extension | Geometry Representation | Units & Notes |
-| :--- | :--- | :--- | :--- |
-| **STEP (ISO 10303-21 AP214)** | `--step` / `.step`, `.stp` | Exact rational/non-rational `B_SPLINE_SURFACE_WITH_KNOTS`, `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` / `SHELL_BASED_SURFACE_MODEL`, `PCURVE` trims | `mm` (default), `cm`, `m`, `inch` — opens directly in Rhino, SolidWorks, Fusion 360, FreeCAD, OCCT |
-| **glTF 2.0 Binary** | `--glb` / `.glb` | Watertight adaptive triangle mesh, named part nodes, linear PBR `metallicRoughness`, Z-up → glTF Y-up | Scaled to metres per `--unit` |
-| **Binary STL** | `--stl` / `.stl` | Binary facet normals + triangles | Model units (3D printing / CAM) |
-| **Wavefront OBJ** | `--obj` / `.obj` | Named `o <part>` meshes (`v`/`vt`/`vn`/`f`) + 3D NURBS curve polylines (`l`) | Model units |
-| **openNURBS B-Rep JSON** | `--onbrep` / `.brep.json` | Sewn topological `ON_Brep` tables (`surfaces`, `c3`, `c2`, `vertices`, `edges`, `trims`, `loops`, `faces`) | Model units (`.3dm` bridge) |
-| **Studio Preview PNG** | `--render` / `.png` | 2× SSAA zero-GPU shaded viewport (`quad` 4-up default, or `perspective`/`top`/`front`/`right`/`iso`) | HUD dimension overlay |
-| **Engineering Blueprint SVG** | `--draw` / `.svg` | 1200×900 4-view software Z-buffer HLR technical drawing (solid visible + dashed hidden + `dx/dy/dz` dimensions) | Vector CAD sheet |
+- **Multi-Face Solid Shelling, Edge Chamfers & Mechanical Primitives**:
+  - `rs.Shell(solid, open_faces, thickness)` (`rs.ShellPolysurface`) hollows closed multi-face B-Rep solids (boxes, cylinders, cones, chamfered housings, non-convex L-brackets, and closed internal `BREP_WITH_VOIDS` cavities) using semantic face selectors (`"top"`, `"bottom"`, `"front"`, `"back"`, `"left"`, `"right"`), indices, or 3D points.
+  - `rs.ChamferEdges(solid, edges, distance)` performs symmetric B-Rep face-surgery chamfers with all semantic edge selectors (`"vertical"`, `"top_rim"`, `"convex"`, `"concave"`, `None`, etc.).
+  - `rs.AddSweep2([rail1, rail2], shapes, closed=False)`, `rs.AddHelix` / `rs.AddSpiral`, watertight closed solid ISO-metric 60° V-threads `rs.AddThread(origin, major_r, pitch, height, internal=False)`, `rs.ProjectCurveToSurface`, and `rs.SectionBrep` (`rs.AddSrfSectionCrvs`).
+- **Bidirectional Pure-Rust `.3dm`, `.step`, `.stl`, `.obj` + Multi-Color `.3mf`**:
+  - Native openNURBS v60 **Rhino `.3dm`** binary writer & v60/v70/v80 reader (`ceros_brep::{export_3dm, import_3dm}`), verified bidirectionally against McNeel `rhino3dm` with zero C++.
+  - Pure-Rust **STEP AP214 importer** (rational B-splines + analytic `PLANE` / `CYLINDRICAL_SURFACE` / `CONICAL_SURFACE` / `SPHERICAL_SURFACE` / `TOROIDAL_SURFACE` + `PCURVE` trims), **`.stl` importer** (auto binary/ASCII with coplanar planar B-Rep face merging), **`.obj` importer**, and **`.3mf` exporter** (PKZIP + Deflate + `#RRGGBBFF` multi-part slicer materials).
+- **`TriBvh` Acceleration & ~15× Smaller Compact `.step` / `.svg`**:
+  - Flat contiguous AABB `TriBvh` accelerates ray-parity inside/outside queries and volumetric clearance linting (`4×–6×` speedup).
+  - Clamped cubic `B_SPLINE_CURVE_WITH_KNOTS` & collinear 2-point `EDGE_CURVE`/`PCURVE` fitting shrinks `.step` exports ~8×–15×; 16×16 Hi-Z tile pyramid + Ramer–Douglas–Peucker `<path>` chaining shrinks 4-view `.svg` blueprints ~12×–20×.
+- **Universal Zero-Tool WASM, `npx ceros`, & Live Browser CAD Studio**:
+  - Zero-`wasm-bindgen` C-ABI `ceros_wasm.wasm` (~750 KB gzipped), Node 18+ `npm/` CLI & MCP package, 4-OS GitHub Release workflow, and zero-backend Browser CAD Playground ([`docs/playground/`](docs/playground/)).
 
-*(Note: Ceros `v0.1.0` is currently export-only; see [`ROADMAP.md`](ROADMAP.md) for planned CAD/mesh importers and current limitations.)*
+---
+
+## Bidirectional CAD, Manufacturing & Visual Format Matrix
+
+| Format | Direction | CLI Flag / Extension | Geometry Representation & Notes |
+| :--- | :---: | :--- | :--- |
+| **STEP (ISO 10303-21 AP214)** | **Import & Export** | `--step`, `--import` / `.step`, `.stp` | Exact rational `B_SPLINE_SURFACE_WITH_KNOTS`, clamped cubic spline edges, analytic surfaces on import, `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS`, `PCURVE` trims (`mm`, `cm`, `m`, `inch`) |
+| **Rhino openNURBS (`.3dm`)** | **Import & Export** | `--3dm`, `--import` / `.3dm` | Pure-Rust openNURBS v60 binary archive (`ON_NurbsCurve`, `ON_NurbsSurface`, `ON_Brep` with 2D `c2` trim loops, part names & RGB colors); reads v60/v70/v80 |
+| **3D Manufacturing (`.3mf`)** | **Export** | `--3mf` / `.3mf` | Pure-Rust 3MF Core Spec v1.2 OPC PKZIP + Deflate archive with welded manifold meshes, unit metadata, and per-part `#RRGGBBFF` sRGB materials |
+| **glTF 2.0 Binary (`.glb`)** | **Export** | `--glb` / `.glb` | Watertight adaptive triangle mesh, named part nodes, linear PBR `metallicRoughness`, Z-up → glTF Y-up (scaled to metres) |
+| **STL (`.stl`)** | **Import & Export** | `--stl`, `--import` / `.stl` | Binary STL export; auto-detected binary/ASCII STL import with coplanar connected-triangle merging into trimmed planar B-Rep faces |
+| **Wavefront OBJ (`.obj`)** | **Import & Export** | `--obj`, `--import` / `.obj` | Named `o`/`g` meshes (`v`/`vn`/`f` tri/quad/n-gon) + 3D NURBS curve polylines (`l`) |
+| **openNURBS B-Rep JSON** | **Export** | `--onbrep` / `.brep.json` | Sewn topological `ON_Brep` tables (`surfaces`, `c3`, `c2`, `vertices`, `edges`, `trims`, `loops`, `faces`) |
+| **Studio Preview PNG** | **Export** | `--render` / `.png` | 2× SSAA zero-GPU GGX + SSAO + soft-shadow shaded viewport (`quad` 4-up default, or `perspective`/`top`/`front`/`right`/`iso`) |
+| **Engineering Blueprint SVG** | **Export** | `--draw` / `.svg` | 1200×900 4-view Hi-Z HLR technical drawing (chained `<path>` visible outlines + dashed hidden lines + `dx/dy/dz` dimensions) |
+
+---
+
+## Reproducible 10-Task Industrial CAD Benchmark
+
+Measured via [`python3 bench/run_bench.py`](bench/run_bench.py) (Apple Silicon single-thread native release binary; full raw data in [`bench/results.json`](bench/results.json)). Every task verifies watertight `CLOSED_SOLID` manifold topology, pairwise `ceros lint` contact accuracy, structural validity across `.step` (zero dangling `#id`s), `.3dm`, `.3mf` (ZIP CRC + XML), `.glb`, `.svg`, `.png`, and **bidirectional `.step` + `.3dm` re-import round-trip**:
+
+| # | Task | Lang | Tokens | Eval + Lint | `.step` | `.3dm` | `.3mf` | `.svg` | Manifold & Round-Trip |
+| :-: | :--- | :-: | --: | --: | --: | --: | --: | --: | :-: |
+| 01 | 6-Hole PCD Flange + `"top_rim"` Fillet | JS | 290 | 11,360 ms | 353.9 KB | 909.8 KB | 1,491.3 KB | 198.8 KB | PASS (1 solid) |
+| 02 | Extruded L-Bracket + `"concave"` R4 Fillet | Py | 210 | 448 ms | 42.5 KB | 89.7 KB | 189.2 KB | 21.5 KB | PASS (1 solid) |
+| 03 | 2-Part Mug & Coaster (`AddPipe` + `PlaceOn`) | Py | 303 | 6,365 ms | 308.0 KB | 818.2 KB | 1,833.8 KB | 231.5 KB | PASS (2 solids, `CONTACT`) |
+| 04 | 4-Section Twisted Cubic NURBS Loft Bottle | Py | 311 | 1,532 ms | 243.6 KB | 306.7 KB | 541.8 KB | 110.9 KB | PASS (1 solid) |
+| 05 | Revolved Spline Vase + Solid `OffsetSurface` | Py | 232 | 7,894 ms | 1,622.6 KB | 1,002.1 KB | 1,205.3 KB | 96.5 KB | PASS (2 solids, `CONTACT`) |
+| 06 | Multi-Face `Shell` Enclosure + `"vertical"` Chamfers | Py | 68 | 254 ms | 59.0 KB | 69.3 KB | 10.7 KB | 20.8 KB | PASS (1 solid) |
+| 07 | Two-Rail `AddSweep2` Transition Duct | Py | 142 | 235 ms | 37.9 KB | 137.6 KB | 375.0 KB | 64.9 KB | PASS (1 solid) |
+| 08 | Helical ISO Metric `AddThread` Stud + Hex Base | Py | 163 | 4,073 ms | 1,160.8 KB | 440.4 KB | 1,498.1 KB | 9,866.7 KB | PASS (2 solids, `CONTACT`) |
+| 09 | `ProjectCurveToSurface` + `SectionBrep` Dome | Py | 136 | 89 ms | 7.4 KB | 2.8 KB | 127.5 KB | 30.0 KB | PASS (1 solid) |
+| 10 | Shelled Cylindrical Cup (`rs.shell`) | JS | 55 | 788 ms | 23.8 KB | 299.9 KB | 155.1 KB | 129.9 KB | PASS (1 solid) |
+| **Summary** | **10 / 10 Pass Rate (`100%`)** | **Py + JS** | **186 med** | **1,160 ms med** | **151.3 KB med** | **303.3 KB med** | **458.4 KB med** | **103.7 KB med** | **100% STEP & 3DM Round-Trip** |
 
 ---
 
 ## Quickstart
 
+### 1. Instant Browser Studio (Zero Install)
+Open [**`https://ruochi.github.io/ceros/`**](https://ruochi.github.io/ceros/) to write Rhino Python or JavaScript in the browser with live Three.js PBR 3D preview, 4-view Studio PNG, 4-view Blueprint SVG, and 1-click `.step` / `.3dm` / `.3mf` / `.glb` / `.stl` downloads.
+
+### 2. Zero-Toolchain Node/WASM CLI (`npx`) or Prebuilt Binary
 ```bash
+# Run directly via Node.js >= 18 (Universal WebAssembly, zero Rust/C++ compiler required)
+npx --yes https://github.com/ruochi/ceros/releases/latest/download/ceros-npm-wasm.tgz spec
+
+# Or build the ~2.2 MB native binary from source
 git clone https://github.com/ruochi/ceros.git
 cd ceros
-cargo build --release
+cargo build --release -p ceros-cli
+```
 
-./target/release/ceros eval --step vase.step --glb vase.glb --render vase.png --draw vase.svg --lint <<'EOF'
+### 3. Model, Lint, Render & Export in One Command
+```bash
+./target/release/ceros eval --step enclosure.step --3dm enclosure.3dm --3mf enclosure.3mf \
+  --glb enclosure.glb --render enclosure.png --draw enclosure.svg --lint <<'EOF'
 import rhinoscriptsyntax as rs
 
-profile = rs.AddInterpCurve([[16.0, 0, 0], [26.0, 0, 18.0], [15.0, 0, 46.0], [20.0, 0, 68.0]])
-outer = rs.AddRevSrf(profile, [[0, 0, 0], [0, 0, 1]])
-vase = rs.OffsetSurface(outer, -2.2, create_solid=True)
-foot = rs.AddCylinder([0, 0, 0], 3.5, 15.0)
-rs.PlaceOn(vase, foot, "top")
-rs.DeleteObjects([profile, outer])
-rs.ObjectColor(vase, "#4E7FA8")
-rs.ObjectColor(foot, "#2F3640")
+box = rs.AddBox([0, 0, 0], 50, 36, 22)
+rs.ChamferEdges(box, "vertical", 3.5)
+rs.Shell(box, "top", 2.5)
+rs.ObjectName(box, "instrument_enclosure")
+rs.ObjectColor(box, "steel")
 EOF
 ```
 
-### CLI Subcommands
-
+### 4. Inspect, Render, or Convert Existing `.step` / `.3dm` / `.stl` / `.obj` Files
 ```bash
-ceros spec                                              # ~460-token rhinoscriptsyntax cheat sheet for LLMs
-ceros eval examples/flange.js --step flange.step --lint # Transactional eval + CAD export + contact lint
-ceros render examples/l_bracket.py --out bracket.png    # 4-view zero-GPU Studio PNG
-ceros draw examples/flange.js --out flange.svg          # Dimensioned 4-view HLR engineering blueprint
-ceros lint examples/mug_assembly.py --json              # Manifold & pairwise assembly contact graph
-ceros inspect examples/twisted_bottle.py                # NURBS control points/knots + exact Gauss mass props
-ceros mcp                                               # Start JSON-RPC 2.0 stdio MCP server
+ceros inspect enclosure.step                        # Parse STEP B-Rep & compute exact Gauss mass props
+ceros render enclosure.3dm --out studio.png         # Render Rhino .3dm directly to 4-view Studio PNG
+ceros draw enclosure.step --out blueprint.svg       # Generate 4-view HLR SVG blueprint from STEP file
+ceros eval enclosure.step --3mf out.3mf --glb o.glb # Headless CAD format converter
+ceros spec                                          # ~520-token rhinoscriptsyntax cheat sheet for LLMs
+ceros mcp                                           # Start JSON-RPC 2.0 stdio MCP server
 ```
 
 ---
 
 ## For AI Agents
 
-Ceros is built for drop-in use by coding and CAD agents via **MCP**, **CLI**, or **Agent Skills**:
+Ceros is built for drop-in use by coding and CAD agents via **MCP**, **CLI**, **WASM**, or **Agent Skills**:
 
 - **One-line agent setup** — paste into Claude Code, Codex, Cursor, or Antigravity:
   ```text
   Run `curl -fsSL https://raw.githubusercontent.com/ruochi/ceros/main/docs/agent-setup.md`, read all of it, and set up Ceros for me.
   ```
 - **Agent Setup Runbook**: [`docs/agent-setup.md`](docs/agent-setup.md)
-- **Agent Skill**: [`SKILL.md`](SKILL.md) (teaches the fused 1-turn `run_script(code, lint: true, views: ["quad"], out: "part.step")` loop)
+- **Agent Skill**: [`SKILL.md`](SKILL.md) (teaches the fused 1-turn `run_script(code, lint: true, views: ["quad"], out: "part.step")` & `import_cad` loop)
 - **Machine-Readable Index**: [`llms.txt`](llms.txt)
 - **Rhino Compatibility & Differences**: [`docs/RHINO_DIFF.md`](docs/RHINO_DIFF.md)
-- **Roadmap & Current Limitations**: [`ROADMAP.md`](ROADMAP.md)
+- **Roadmap & Remaining Limitations**: [`ROADMAP.md`](ROADMAP.md)
 - **Architecture & Contributor Guide**: [`AGENTS.md`](AGENTS.md)
 
 ### MCP Server Configuration (`ceros mcp`)
@@ -123,11 +158,11 @@ Ceros is built for drop-in use by coding and CAD agents via **MCP**, **CLI**, or
 
 ## Workspace Layout
 
-- `crates/ceros-core` — Zero-dependency `f64` rational NURBS math, `CreaseSplitting`, SSI intersection, rolling-ball fillets, offsets, Gauss quadrature, and adaptive tessellation.
-- `crates/ceros-brep` — Trimmed B-Rep booleans, semantic edge fillets, assembly contact-graph `lint`, zero-GPU Studio PNG & HLR SVG blueprint renderer, and `.step` / `.glb` / `.stl` / `.obj` / `ON_Brep` exporters.
+- `crates/ceros-core` — Zero-dependency `f64` rational NURBS math, `TriBvh`, `CreaseSplitting`, SSI intersection, `sweep2`, `helix_curve`, `thread_surfaces`, rolling-ball fillets, offsets, Gauss quadrature, and adaptive tessellation.
+- `crates/ceros-brep` — Trimmed B-Rep booleans, multi-face `shell_solid`, semantic `fillet_solid_edges` & `chamfer_solid_edges`, curve projection & plane sectioning, assembly `lint`, zero-GPU Studio PNG & Hi-Z HLR SVG renderer, and bidirectional `.step` / `.3dm` / `.stl` / `.obj` + `.3mf` / `.glb` / `ON_Brep` I/O.
 - `crates/ceros-lang` — Copy-on-write transactional `Session` & zero-dependency bilingual Rhino Python + JavaScript/TypeScript `rhinoscriptsyntax` (`rs.*`) interpreter.
 - `crates/ceros-cli` — Unified `ceros` CLI (`eval`, `render`, `draw`, `inspect`, `lint`, `spec`, and `mcp` stdio server).
-- `crates/ceros-wasm` — `wasm-bindgen` bindings (`CerosSession`) compiling to a standalone `~1.8 MB` `.wasm` module.
+- `crates/ceros-wasm` — Universal zero-dependency C-ABI WebAssembly module (`ceros_wasm.wasm`) powering `npm/` (`npx ceros`, `ceros-mcp`, `CerosSession` SDK) and `docs/playground/`.
 
 ## License
 

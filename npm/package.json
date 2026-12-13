@@ -1,0 +1,53 @@
+{
+  "name": "ceros",
+  "version": "0.2.0",
+  "description": "Zero-GPU NURBS & Trimmed B-Rep CAD engine, bilingual Rhino Python + JS CLI, and MCP server powered by WebAssembly",
+  "type": "module",
+  "license": "MIT",
+  "author": "ruochi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ruochi/ceros.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/ruochi/ceros",
+  "keywords": [
+    "cad",
+    "nurbs",
+    "brep",
+    "step",
+    "rhino",
+    "rhinoscriptsyntax",
+    "mcp",
+    "wasm",
+    "ai-agents",
+    "3d"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "ceros": "./bin/ceros.mjs",
+    "ceros-mcp": "./bin/ceros-mcp.mjs"
+  },
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "wasm/ceros_wasm.wasm",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "prepack": "node ./scripts/build.mjs",
+    "test": "node ./test.mjs"
+  }
+}

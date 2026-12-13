@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use ceros_core::construct::bilinear_surface;
+use ceros_core::construct::{bilinear_surface, loft, LoftOptions};
+use ceros_core::curve::CurveData;
 use ceros_core::errors::{fail, fail_hint, NurbsResult};
 use ceros_core::fillet::{dist_to_points, fillet_surface_from_spine, rolling_ball_spines, FilletSpine};
 use ceros_core::geom2d::{dist_to_region_boundary, map_region, point_in_region};
@@ -13,7 +14,7 @@ use ceros_core::measure::surface_closest_param;
 use ceros_core::surface::{
     surface_derivs, surface_domain_u, surface_domain_v, surface_point, SurfaceData,
 };
-use ceros_core::vec::{add, cross, dot, length, normalize, scale, sub, Vec2, Vec3};
+use ceros_core::vec::{add, cross, dot, length, normalize, scale, sub, to_homogeneous, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::brep::{
@@ -1280,6 +1281,518 @@ pub fn fillet_solid_edges(
         }
         let picked_clone = picked_edge.clone();
         current = fillet_edge(&current, &now, &picked_clone, radius, tol)?;
+    }
+
+    Ok(current)
+}
+
+// ---------------------------------------------------------------- Solid Edge Chamfers
+
+fn evenly_spaced_indices(pts: &[Vec3], count: usize) -> Vec<usize> {
+    let acc = cumulative(pts);
+    let total = *acc.last().unwrap_or(&0.0);
+    let mut out: Vec<usize> = Vec::with_capacity(count + 1);
+    let mut j = 0usize;
+    let denom = count.saturating_sub(1).max(1) as f64;
+    for k in 0..count {
+        let target = (total * k as f64) / denom;
+        while j + 1 < acc.len() && acc[j + 1] <= target {
+            j += 1;
+        }
+        let pick = if j + 1 < acc.len() && acc[j + 1] - target < target - acc[j] {
+            j + 1
+        } else {
+            j
+        };
+        if out.last().copied() != Some(pick) {
+            out.push(pick);
+        }
+    }
+    if !pts.is_empty() && out.last().copied() != Some(pts.len() - 1) {
+        out.push(pts.len() - 1);
+    }
+    out
+}
+
+/// Construct a degree-1-across (`u`), cubic-along (`v`) ruled chamfer NURBS surface connecting
+/// `sp.on_a` (`u = 0`) directly to `sp.on_b` (`u = 1`), adaptively refining stations within `tol`.
+pub fn chamfer_surface_from_spine(sp: &FilletSpine, tol: f64) -> NurbsResult<SurfaceData> {
+    let n0 = if sp.closed {
+        sp.centers.len().saturating_sub(1)
+    } else {
+        sp.centers.len()
+    };
+    if n0 < 2 {
+        return fail("TOO_FEW_POINTS", "chamfer_surface_from_spine: spine needs at least 2 stations.");
+    }
+    let c_pts = &sp.centers[..n0];
+    let pa = &sp.on_a[..n0];
+    let pb = &sp.on_b[..n0];
+
+    let r = length(sub(pa[0], c_pts[0])).max(tol);
+    let mut spine_len = 0.0;
+    for w in c_pts.windows(2) {
+        spine_len += length(sub(w[1], w[0]));
+    }
+    if sp.closed {
+        spine_len += length(sub(c_pts[0], *c_pts.last().unwrap()));
+    }
+
+    let mut loop_pts = c_pts.to_vec();
+    if sp.closed {
+        loop_pts.push(c_pts[0]);
+    }
+
+    let min_sections = if sp.closed { 8 } else { 4 };
+    let mut count = c_pts
+        .len()
+        .min(min_sections.max((spine_len / r).ceil() as usize + 1));
+
+    loop {
+        let mut idx = evenly_spaced_indices(&loop_pts, count);
+        if sp.closed {
+            idx.retain(|&i| i < c_pts.len());
+        }
+        let sections: Vec<CurveData> = idx
+            .iter()
+            .map(|&i| CurveData {
+                degree: 1,
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                cv: vec![to_homogeneous(pa[i], 1.0), to_homogeneous(pb[i], 1.0)],
+            })
+            .collect();
+        let s = loft(
+            &sections,
+            LoftOptions {
+                closed: sp.closed,
+                ..LoftOptions::default()
+            },
+        )?;
+        if count >= c_pts.len() {
+            return Ok(s);
+        }
+        let mut worst = 0.0_f64;
+        for w in idx.windows(2) {
+            let mid = (w[0] + w[1]) / 2;
+            if mid == w[0] || mid == w[1] {
+                continue;
+            }
+            let target = lerp3(pa[mid], pb[mid], 0.5);
+            let uv = surface_closest_param(&s, target);
+            worst = worst.max(length(sub(surface_point(&s, uv[0], uv[1]), target)));
+        }
+        if worst <= tol {
+            return Ok(s);
+        }
+        count = (count * 2).min(c_pts.len());
+    }
+}
+
+/// Test whether `p` lies in the cut-off corner half-plane beyond the flat chamfer chord `a -- b`.
+fn in_chamfer_zone(st: &[Station], p: Vec3) -> bool {
+    let cs: Vec<Vec3> = st.iter().map(|x| x.c).collect();
+    let acc = cumulative(&cs);
+    let (s, _) = project_arc_len(&cs, &acc, p);
+    let mut i = 0usize;
+    while i + 2 < acc.len() && acc[i + 1] < s {
+        i += 1;
+    }
+    let denom = if acc[i + 1] - acc[i] > 0.0 {
+        acc[i + 1] - acc[i]
+    } else {
+        1.0
+    };
+    let x = mix_station(st[i], st[i + 1], (s - acc[i]) / denom);
+    let tan = normalize(sub(st[i + 1].c, st[i].c));
+    let flat = |v: Vec3| sub(v, scale(tan, dot(v, tan)));
+    let a = flat(sub(x.a, x.c));
+    let b = flat(sub(x.b, x.c));
+    let q = flat(sub(p, x.c));
+
+    // Chord `a -- b` has outward corner bisector `m_dir = a + b`; points on the sharp-corner side
+    // of the chord satisfy `dot(q, m_dir) > dot(a, m_dir)` while lying in the sector `a..b`.
+    let m_dir = add(a, b);
+    let chord_level = dot(a, m_dir);
+    if dot(q, m_dir) <= chord_level * (1.0 + 1e-6) {
+        return false;
+    }
+    let n = cross(a, b);
+    dot(cross(a, q), n) >= 0.0 && dot(cross(q, b), n) >= 0.0
+}
+
+/// Chamfer a single mated edge `picked` of `faces` with symmetric setback `distance` along both
+/// adjacent faces, returning the updated closed B-Rep faces.
+pub fn chamfer_edge(
+    faces: &[NurbsSurface],
+    edges: &[BrepEdge],
+    picked: &BrepEdge,
+    distance: f64,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsSurface>> {
+    if !(distance > 0.0 && distance.is_finite()) {
+        return fail(
+            "BAD_DISTANCE",
+            format!("chamfer_edge: distance must be > 0, got {distance}."),
+        );
+    }
+    if picked.kind != EdgeKind::Mated || picked.faces.len() != 2 || picked.faces[0] == picked.faces[1]
+    {
+        return fail(
+            "BAD_EDGE",
+            format!(
+                "chamfer_edge: edge is {}; only edges shared by two distinct faces can be chamfered.",
+                if picked.kind == EdgeKind::Seam {
+                    "a seam of a closed surface"
+                } else {
+                    "not shared by two faces"
+                }
+            ),
+        );
+    }
+
+    let snap = tol * 10.0;
+    let edge = chain_of(edges, picked, snap);
+    let (ia, ib) = (edge.faces[0], edge.faces[1]);
+    let a = &faces[ia];
+    let b = &faces[ib];
+    let signs_ab = outward_signs(faces, &[a.clone(), b.clone()]);
+    let (sa, sb) = (signs_ab[0], signs_ab[1]);
+
+    let (mid_p, mid_t) = midpoint_of(&edge.points);
+    let uv_a = surface_closest_param(&a.data, mid_p);
+    let uv_b = surface_closest_param(&b.data, mid_p);
+    let n_a = normalize(scale(a.normal_at(uv_a[0], uv_a[1]), sa));
+    let n_b = normalize(scale(b.normal_at(uv_b[0], uv_b[1]), sb));
+    if length(cross(n_a, n_b)) < 1e-3 {
+        return fail(
+            "SMOOTH_EDGE",
+            "chamfer_edge: the faces meet smoothly along this edge; there is nothing to chamfer.",
+        );
+    }
+
+    // Tangent ball radius giving symmetric setback `distance` along both faces:
+    // r_ball = distance * tan(beta / 2) = distance * sqrt((1 + n_a · n_b) / (1 - n_a · n_b)).
+    let c = dot(n_a, n_b).clamp(-0.999, 0.999);
+    let r = distance * ((1.0 + c) / (1.0 - c)).max(1e-6).sqrt();
+
+    let span = (tol * 20.0).max(r * 0.05);
+    let mut into = normalize(cross(n_a, mid_t));
+    if !inside_face(a, surface_closest_param(&a.data, add(mid_p, scale(into, span)))) {
+        into = scale(into, -1.0);
+    }
+    let convex = dot(n_b, into) < 0.0;
+    let side = if convex { -1.0 } else { 1.0 };
+
+    let raw_spines = rolling_ball_spines(&a.data, &b.data, r, side * sa, side * sb, tol)?;
+    let runs = join_runs(raw_spines.iter().map(stations_of).collect(), snap);
+
+    let mut best: Option<(Vec<Station>, f64)> = None;
+    for run in runs {
+        let cs: Vec<Vec3> = run.iter().map(|x| x.c).collect();
+        let acc = cumulative(&cs);
+        let (_, d) = project_arc_len(&cs, &acc, mid_p);
+        if best.as_ref().map_or(true, |(_, bd)| d < *bd) {
+            best = Some((run, d));
+        }
+    }
+    let Some((mut st, best_d)) = best else {
+        return fail_hint(
+            "NO_CHAMFER",
+            format!("chamfer_edge: a chamfer of setback {distance} does not fit along this edge."),
+            "Try a smaller distance.",
+        );
+    };
+    if best_d > r * 20.0 {
+        return fail_hint(
+            "NO_CHAMFER",
+            format!("chamfer_edge: a chamfer of setback {distance} does not fit along this edge."),
+            "Try a smaller distance.",
+        );
+    }
+
+    let loops = st.len() > 3 && length(sub(st[0].c, st.last().unwrap().c)) < snap;
+    let closed = edge.closed && loops;
+    if edge.closed && !closed {
+        return fail_hint(
+            "NO_CHAMFER",
+            format!("chamfer_edge: the chamfer of distance {distance} does not run the whole closed edge."),
+            "Try a smaller distance.",
+        );
+    }
+    if closed {
+        let first = st[0];
+        let last = st.last_mut().unwrap();
+        last.c = first.c;
+        last.a = first.a;
+        last.b = first.b;
+    } else {
+        if loops {
+            let mut far = 0usize;
+            for (i, s) in st.iter().enumerate() {
+                if length(sub(s.c, mid_p)) > length(sub(st[far].c, mid_p)) {
+                    far = i;
+                }
+            }
+            let n_minus_1 = st.len() - 1;
+            let mut reopened = st[far..n_minus_1].to_vec();
+            reopened.extend_from_slice(&st[..=far]);
+            st = reopened;
+        }
+        let cs: Vec<Vec3> = st.iter().map(|x| x.c).collect();
+        let acc = cumulative(&cs);
+        let (mut p0, _) = project_arc_len(&cs, &acc, edge.points[0]);
+        let (mut p1, _) = project_arc_len(&cs, &acc, *edge.points.last().unwrap());
+        if p0 > p1 {
+            st.reverse();
+            let cs2: Vec<Vec3> = st.iter().map(|x| x.c).collect();
+            let acc2 = cumulative(&cs2);
+            p0 = project_arc_len(&cs2, &acc2, edge.points[0]).0;
+            p1 = project_arc_len(&cs2, &acc2, *edge.points.last().unwrap()).0;
+        }
+        st = clip_spine(&st, p0 - 3.0 * r, p1 + 3.0 * r);
+    }
+
+    let chamfer_data = chamfer_surface_from_spine(&to_spine(&st, closed), tol)?;
+    let chamfer_srf = NurbsSurface::new("chamfer-srf", chamfer_data)?;
+    let zone = |f: &NurbsSurface| in_chamfer_zone(&st, face_sample(f).0);
+
+    let cuts_on = |s: &NurbsSurface, is_a: bool| -> Vec<Cut> {
+        let [u0, u1] = s.domain_u();
+        let [v0, v1] = s.domain_v();
+        let du = (u1 - u0) * 0.25;
+        let dv = (v1 - v0) * 0.25;
+        let mut out = Vec::new();
+        let mut cur = Cut {
+            uv: Vec::new(),
+            pts: Vec::new(),
+        };
+        for x in &st {
+            let uv = if is_a { x.ua } else { x.ub };
+            let pt = if is_a { x.a } else { x.b };
+            if let Some(&prev) = cur.uv.last() {
+                if (uv[0] - prev[0]).abs() > du || (uv[1] - prev[1]).abs() > dv {
+                    if cur.uv.len() >= 2 {
+                        out.push(cur);
+                    }
+                    cur = Cut {
+                        uv: Vec::new(),
+                        pts: Vec::new(),
+                    };
+                }
+            }
+            cur.uv.push(uv);
+            cur.pts.push(pt);
+        }
+        if cur.uv.len() >= 2 {
+            out.push(cur);
+        }
+        out
+    };
+
+    let kept_a: Vec<NurbsSurface> = split_face(a, &cuts_on(a, true), tol)
+        .into_iter()
+        .filter(|f| !zone(f))
+        .collect();
+    let kept_b: Vec<NurbsSurface> = split_face(b, &cuts_on(b, false), tol)
+        .into_iter()
+        .filter(|f| !zone(f))
+        .collect();
+    if kept_a.is_empty() || kept_b.is_empty() {
+        return fail_hint(
+            "NO_CHAMFER",
+            format!("chamfer_edge: distance {distance} is wider than a face along the edge."),
+            "Try a smaller distance.",
+        );
+    }
+
+    let mut removed: HashSet<usize> = HashSet::from([ia, ib]);
+    let mut added: Vec<NurbsSurface> = Vec::new();
+    added.extend(kept_a);
+    added.extend(kept_b);
+    let mut chamfer_cuts: Vec<Cut> = Vec::new();
+
+    if !closed {
+        let mut convex_end_pieces: HashMap<usize, Vec<NurbsSurface>> = HashMap::new();
+        for v in [edge.points[0], *edge.points.last().unwrap()] {
+            let ends = faces_at(faces, edges, v, &[ia, ib], snap);
+            let through = |target: &NurbsSurface| -> NurbsResult<(Vec<Cut>, Vec<Cut>)> {
+                let mut on_f = Vec::new();
+                let mut on_e = Vec::new();
+                for raw_br in intersect_surfaces(&chamfer_srf.data, &target.data, tol)? {
+                    let br = extend_ssi_branch_to_boundaries(
+                        &raw_br,
+                        &chamfer_srf.data,
+                        &target.data,
+                        tol,
+                    );
+                    for piece in clip_branch(&br, &chamfer_srf, target) {
+                        on_f.push(Cut {
+                            uv: piece.uv_a,
+                            pts: piece.pts.clone(),
+                        });
+                        on_e.push(Cut {
+                            uv: piece.uv_b,
+                            pts: piece.pts,
+                        });
+                    }
+                }
+                Ok((on_f, on_e))
+            };
+
+            if convex {
+                for ie in ends {
+                    let current_frags = convex_end_pieces
+                        .remove(&ie)
+                        .unwrap_or_else(|| vec![faces[ie].clone()]);
+                    let mut next_frags = Vec::new();
+                    let mut hit_any = false;
+                    for frag in current_frags {
+                        let (on_f, on_e) = through(&frag)?;
+                        if on_f.is_empty() {
+                            next_frags.push(frag);
+                        } else {
+                            hit_any = true;
+                            chamfer_cuts.extend(on_f);
+                            next_frags.extend(
+                                split_face(&frag, &on_e, tol)
+                                    .into_iter()
+                                    .filter(|f| !zone(f)),
+                            );
+                        }
+                    }
+                    if hit_any {
+                        removed.insert(ie);
+                        convex_end_pieces.insert(ie, next_frags);
+                    } else if removed.contains(&ie) {
+                        convex_end_pieces.insert(ie, next_frags);
+                    }
+                }
+            } else {
+                if ends.is_empty() {
+                    continue;
+                }
+                let e0 = &faces[ends[0]];
+                let (pl_origin, raw_n, _) = face_sample(e0);
+                let pl_normal = normalize(raw_n);
+                let max_off = ends
+                    .iter()
+                    .flat_map(|&ie| faces[ie].points())
+                    .map(|p| dot(sub(p, pl_origin), pl_normal).abs())
+                    .fold(0.0_f64, f64::max);
+                if max_off > tol {
+                    return fail_hint(
+                        "NOT_SUPPORTED",
+                        "chamfer_edge: a concave edge can only end on planar faces.",
+                        "Chamfer a convex edge, or end the concave edge on a flat face.",
+                    );
+                }
+                let patch = plane_patch(pl_origin, pl_normal, &chamfer_srf)?;
+                let (on_f, on_e) = through(&patch)?;
+                chamfer_cuts.extend(on_f);
+                for c in on_e {
+                    let mut loop_pts = c.pts;
+                    loop_pts.push(v);
+                    let (caps, _) = planar_faces(&[loop_pts], tol);
+                    added.extend(caps);
+                }
+            }
+        }
+        for (_, frags) in convex_end_pieces {
+            added.extend(frags);
+        }
+    }
+
+    let mut chamfer_pieces = vec![chamfer_srf.clone()];
+    if !chamfer_cuts.is_empty() {
+        let center = st[st.len() / 2];
+        let probe_pt = lerp3(center.a, center.b, 0.5);
+        let [mu, mv] = surface_closest_param(&chamfer_srf.data, probe_pt);
+        chamfer_pieces = split_face(&chamfer_srf, &chamfer_cuts, tol)
+            .into_iter()
+            .filter(|f| inside_face(f, [mu, mv]))
+            .collect();
+        if chamfer_pieces.is_empty() {
+            chamfer_pieces = vec![chamfer_srf];
+        }
+    }
+
+    let mut out: Vec<NurbsSurface> = faces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| if removed.contains(&i) { None } else { Some(f.clone()) })
+        .collect();
+    out.extend(added);
+    out.extend(chamfer_pieces);
+
+    if is_closed_solid(faces, tol) {
+        if !is_closed_solid(&out, tol) {
+            return fail_hint(
+                "CHAMFER_FAILED",
+                format!("chamfer_edge: the chamfer of distance {distance} did not close up with surrounding faces."),
+                "Try a smaller distance, or chamfer fewer edges at a time.",
+            );
+        }
+        orient_outward(&mut out);
+    }
+    Ok(out)
+}
+
+/// Sequentially chamfer all edges selected by `selectors` on `faces` with symmetric setback `distance`,
+/// tracking edges by their 3D midpoints across face surgeries.
+pub fn chamfer_solid_edges(
+    faces: &[NurbsSurface],
+    selectors: &[EdgeSelector],
+    distance: f64,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsSurface>> {
+    if !(distance > 0.0 && distance.is_finite()) {
+        return fail(
+            "BAD_DISTANCE",
+            format!("chamfer_solid_edges: distance must be > 0, got {distance}."),
+        );
+    }
+    let mut current: Vec<NurbsSurface> = faces.to_vec();
+    let initial_edges = brep_edges(&current, tol);
+    let selected = pick_brep_edges(&current, &initial_edges, selectors, tol)?;
+    let marks: Vec<Vec3> = selected
+        .iter()
+        .map(|e| midpoint_of(&e.points).0)
+        .collect();
+
+    for m in marks {
+        let now = brep_edges(&current, tol);
+        let mut best: Option<(&BrepEdge, f64)> = None;
+        for e in &now {
+            if e.kind != EdgeKind::Mated {
+                continue;
+            }
+            let d = dist_to_points(m, &e.points);
+            if best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((e, d));
+            }
+        }
+        let Some((picked_edge, dist)) = best else {
+            return fail_hint(
+                "CHAMFER_FAILED",
+                format!(
+                    "chamfer_solid_edges: an earlier chamfer consumed the edge near [{:.4}, {:.4}, {:.4}].",
+                    m[0], m[1], m[2]
+                ),
+                "Use a smaller distance.",
+            );
+        };
+        if dist > tol * 10.0 {
+            return fail_hint(
+                "CHAMFER_FAILED",
+                format!(
+                    "chamfer_solid_edges: an earlier chamfer consumed the edge near [{:.4}, {:.4}, {:.4}].",
+                    m[0], m[1], m[2]
+                ),
+                "Use a smaller distance.",
+            );
+        }
+        let picked_clone = picked_edge.clone();
+        current = chamfer_edge(&current, &now, &picked_clone, distance, tol)?;
     }
 
     Ok(current)

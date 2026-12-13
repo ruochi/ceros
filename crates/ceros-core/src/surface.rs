@@ -1,5 +1,5 @@
 use crate::basis::{basis_funs, binomial, ders_basis_funs, find_span};
-use crate::vec::{cross, from_homogeneous, normalize, Vec3, Vec4};
+use crate::vec::{cross, from_homogeneous, length, normalize, Vec3, Vec4};
 
 /// Raw NURBS surface data. `cv[i][j]` is row `i` (u direction) and column `j` (v direction).
 #[derive(Debug, Clone, PartialEq)]
@@ -119,10 +119,17 @@ pub fn surface_derivs(s: &SurfaceData, u: f64, v: f64, d: usize) -> Vec<Vec<Vec3
     skl
 }
 
-/// Raw unit normal `Su × Sv` at `(u, v)`; `[0, 0, 0]` when degenerate (e.g. at a pole).
+/// Raw unit normal `Su × Sv` at `(u, v)`; `[0, 0, 0]` when degenerate (e.g. at a pole where one partial vanishes to floating-point noise).
 pub fn surface_normal_raw(s: &SurfaceData, u: f64, v: f64) -> Vec3 {
     let d = surface_derivs(s, u, v, 1);
-    normalize(cross(d[1][0], d[0][1]))
+    let su = d[1][0];
+    let sv = d[0][1];
+    let c = cross(su, sv);
+    let scale_ref = (length(su) + length(sv)).max(1e-12);
+    if length(c) <= 1e-10 * scale_ref * scale_ref {
+        return [0.0, 0.0, 0.0];
+    }
+    normalize(c)
 }
 
 #[inline]

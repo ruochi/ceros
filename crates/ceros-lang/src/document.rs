@@ -2,9 +2,10 @@
 //! geometric inspection, craftsmanship linting, studio/blueprint rendering, and CAD exporters.
 
 use ceros_brep::{
-    brep_topology, draw_blueprint_svg, draw_blueprint_svg_with_options, export_glb, export_obj,
-    export_step, export_stl, face_region, is_closed_solid, lint_objects, object_distance,
-    outward_signs, render_png, render_scene_png, BlueprintOptions, ExportStepOptions, LintReport,
+    brep_topology, draw_blueprint_svg, draw_blueprint_svg_with_options, export_3dm, export_3mf,
+    export_glb, export_obj, export_step, export_stl, face_region, import_3dm, import_obj,
+    import_step, import_stl, is_closed_solid, lint_objects, object_distance, outward_signs,
+    render_png, render_scene_png, BlueprintOptions, ExportStepOptions, ImportReport, LintReport,
     ModelObject, NurbsCurve, NurbsSurface, RenderItem, RenderOptions, StepUnit, ViewKind,
 };
 use ceros_core::errors::{fail, fail_hint, NurbsResult};
@@ -536,6 +537,98 @@ impl Document {
     pub fn export_obj(&self, ids: Option<&[String]>) -> NurbsResult<String> {
         let items = self.render_items(ids)?;
         Ok(export_obj(&items))
+    }
+
+    /// Export selected (or all) document objects to 3D Manufacturing Format `.3mf` (PKZIP + Deflate + multi-color XML).
+    pub fn export_3mf(&self, unit: StepUnit, ids: Option<&[String]>) -> NurbsResult<Vec<u8>> {
+        let items = self.render_items(ids)?;
+        Ok(export_3mf(&items, unit))
+    }
+
+    /// Export selected (or all) document objects to pure-Rust Rhino `.3dm` (openNURBS v60), returning `(bytes, warnings)`.
+    pub fn export_3dm(
+        &self,
+        unit: StepUnit,
+        ids: Option<&[String]>,
+    ) -> NurbsResult<(Vec<u8>, Vec<String>)> {
+        let objs = self.resolve_objects(ids)?;
+        Ok(export_3dm(&objs, unit, self.tolerance))
+    }
+
+    // ---------------------------------------------------------------- CAD & Mesh Importers
+
+    fn register_import_report(&mut self, report: ImportReport) -> (Vec<String>, Vec<String>) {
+        let mut ids = Vec::with_capacity(report.objects.len());
+        for mut obj in report.objects {
+            // Allocate fresh sequential document IDs (`obj-1`, `obj-2`, ...) to avoid collisions.
+            obj.set_id(String::new());
+            ids.push(self.register(obj));
+        }
+        (ids, report.warnings)
+    }
+
+    /// Import an ISO 10303-21 `.step`/`.stp` text buffer into the document, returning `(imported_ids, warnings)`.
+    pub fn import_step(&mut self, text: &str) -> NurbsResult<(Vec<String>, Vec<String>)> {
+        let report = import_step(text, self.tolerance)?;
+        Ok(self.register_import_report(report))
+    }
+
+    /// Import a Rhino `.3dm` binary archive into the document, returning `(imported_ids, warnings)`.
+    pub fn import_3dm(&mut self, bytes: &[u8]) -> NurbsResult<(Vec<String>, Vec<String>)> {
+        let report = import_3dm(bytes, self.tolerance)?;
+        Ok(self.register_import_report(report))
+    }
+
+    /// Import a binary or ASCII `.stl` file into the document (merging coplanar faces), returning `(imported_ids, warnings)`.
+    pub fn import_stl(
+        &mut self,
+        bytes: &[u8],
+        name_hint: Option<&str>,
+    ) -> NurbsResult<(Vec<String>, Vec<String>)> {
+        let report = import_stl(bytes, name_hint, self.tolerance)?;
+        Ok(self.register_import_report(report))
+    }
+
+    /// Import a Wavefront `.obj` text buffer into the document, returning `(imported_ids, warnings)`.
+    pub fn import_obj(&mut self, text: &str) -> NurbsResult<(Vec<String>, Vec<String>)> {
+        let report = import_obj(text, self.tolerance)?;
+        Ok(self.register_import_report(report))
+    }
+
+    /// Import a CAD/mesh byte buffer by format (`"step" | "stp" | "3dm" | "stl" | "obj"`).
+    pub fn import_bytes(
+        &mut self,
+        format: &str,
+        bytes: &[u8],
+        name_hint: Option<&str>,
+    ) -> NurbsResult<(Vec<String>, Vec<String>)> {
+        match format.trim().to_ascii_lowercase().as_str() {
+            "step" | "stp" => {
+                let text = std::str::from_utf8(bytes).map_err(|e| {
+                    ceros_core::NurbsError::new(
+                        "BAD_UTF8",
+                        format!("STEP file is not valid UTF-8: {e}"),
+                    )
+                })?;
+                self.import_step(text)
+            }
+            "3dm" => self.import_3dm(bytes),
+            "stl" => self.import_stl(bytes, name_hint),
+            "obj" => {
+                let text = std::str::from_utf8(bytes).map_err(|e| {
+                    ceros_core::NurbsError::new(
+                        "BAD_UTF8",
+                        format!("OBJ file is not valid UTF-8: {e}"),
+                    )
+                })?;
+                self.import_obj(text)
+            }
+            other => fail_hint(
+                "BAD_IMPORT_FORMAT",
+                format!("Unsupported import format \"{other}\"."),
+                "Supported CAD/mesh import formats: step, stp, 3dm, stl, obj.",
+            ),
+        }
     }
 
     /// Export openNURBS `ON_Brep` topological & geometric tables (and curves) as structured JSON.

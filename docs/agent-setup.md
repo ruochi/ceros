@@ -1,26 +1,27 @@
 # Ceros — Autonomous Agent Setup Runbook
 
-Follow these steps to build, verify, and register **Ceros** (`ceros` CLI + `ceros mcp` server + Agent Skill) for local CAD modeling.
+Follow these steps to install, verify, and register **Ceros `v0.2.0`** (`ceros` CLI + `ceros mcp` server + Agent Skill) for local CAD modeling.
 
-## 1. Prerequisites & Build
+## 1. Install or Build `ceros`
 
-Ensure Rust (`cargo`, stable toolchain) is installed. Clone and build the single `~2.0 MB` release binary:
+### Option A — Zero-Toolchain via Node.js (`>= 18`, Universal WebAssembly)
+Run directly from a GitHub Release tarball or local repo without needing Rust or C/C++ installed:
+```bash
+npx --yes https://github.com/ruochi/ceros/releases/latest/download/ceros-npm-wasm.tgz --version
+```
 
+### Option B — Prebuilt Native Binary (GitHub Releases, `~2.2 MB`)
+Download the prebuilt archive for macOS (`aarch64` / `x86_64`), Linux (`x86_64`), or Windows (`x86_64`) from [`https://github.com/ruochi/ceros/releases/latest`](https://github.com/ruochi/ceros/releases/latest) and place `ceros` on `PATH` (e.g. `~/.local/bin/ceros`).
+
+### Option C — Build from Source (`cargo`)
 ```bash
 git clone https://github.com/ruochi/ceros.git
 cd ceros
 cargo build --release -p ceros-cli
-```
-
-Optionally copy or symlink the binary onto `PATH`:
-
-```bash
-mkdir -p ~/.local/bin
-cp target/release/ceros ~/.local/bin/ceros
+mkdir -p ~/.local/bin && cp target/release/ceros ~/.local/bin/ceros
 ```
 
 Verify the binary responds:
-
 ```bash
 ceros --version
 ceros spec
@@ -41,17 +42,18 @@ Add `ceros mcp` (`stdio` JSON-RPC 2.0, supporting both newline-delimited JSON an
 }
 ```
 
-*(If `ceros` is not on `PATH`, set `"command"` to the absolute path `/path/to/ceros/target/release/ceros`.)*
+*(If using the zero-install npm/WASM package without a native binary, use `"command": "npx"` and `"args": ["-y", "https://github.com/ruochi/ceros/releases/latest/download/ceros-npm-wasm.tgz", "mcp"]`.)*
 
 ## 3. Install the Agent Skill (Optional)
 
-Copy [`SKILL.md`](../SKILL.md) into your coding agent's skills directory (for example `~/.agents/skills/ceros/SKILL.md` or `.claude/skills/ceros/SKILL.md`) so agents automatically know the fused 1-turn `run_script(code, lint: true, views: ["quad"], out: "part.step")` workflow and semantic `FilletEdges` selectors.
+Copy [`SKILL.md`](../SKILL.md) into your coding agent's skills directory (for example `~/.agents/skills/ceros/SKILL.md` or `.claude/skills/ceros/SKILL.md`) so agents automatically know the fused 1-turn `run_script(code, lint: true, views: ["quad"], out: "part.step")` workflow, `import_cad`, and semantic `FilletEdges` / `ChamferEdges` / `Shell` selectors.
 
 ## 4. Smoke Test
 
-Run a quick 1-command smoke test to confirm NURBS boolean, semantic edge fillet, Studio PNG render, and STEP AP214 export all succeed:
+Run a quick 1-command smoke test to confirm NURBS boolean, semantic edge fillet, Studio PNG render, `.step` / `.3dm` / `.3mf` export, and `.step` import round-trip all succeed:
 
 ```bash
-ceros eval examples/flange.js --step /tmp/ceros_smoke.step --render /tmp/ceros_smoke.png --lint
-rm -f /tmp/ceros_smoke.step /tmp/ceros_smoke.png
+ceros eval examples/flange.js --step /tmp/ceros_smoke.step --3dm /tmp/ceros_smoke.3dm --3mf /tmp/ceros_smoke.3mf --render /tmp/ceros_smoke.png --lint
+ceros inspect /tmp/ceros_smoke.step > /dev/null
+rm -f /tmp/ceros_smoke.step /tmp/ceros_smoke.3dm /tmp/ceros_smoke.3mf /tmp/ceros_smoke.png
 ```

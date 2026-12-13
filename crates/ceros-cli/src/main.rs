@@ -7,14 +7,17 @@ mod spec;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ceros_brep::{StepUnit, ViewKind};
-use ceros_lang::Session;
+use ceros_lang::{RunResult, Session};
 use serde_json::json;
 
-use crate::export_io::{resolve_output_path, write_export, ExportRequest, ExportSummary};
+use crate::export_io::{
+    detect_import_format, import_file, resolve_output_path, write_export, ExportRequest,
+    ExportSummary,
+};
 
 const HELP_TEXT: &str = "\
 Ceros — Zero-GPU Pure-Rust NURBS & Trimmed B-Rep CAD Engine for AI Agents
@@ -23,18 +26,21 @@ USAGE:
   ceros <COMMAND> [OPTIONS]
 
 COMMANDS:
-  eval [script|-]     Execute a Rhino Python / JS script and optionally export/render/draw/lint
-  render <script|->   Render a 2x SSAA Studio PNG preview (--out preview.png --view quad)
-  draw <script|->     Generate a 4-view HLR dimensioned vector SVG blueprint (--out part.svg)
-  lint <script|->     Run manifold & multi-part assembly contact-graph lint
-  inspect <script|->  Inspect scene objects, NURBS definitions, and exact Gauss mass properties
-  spec                Print compact (~450-token) LLM `rhinoscriptsyntax` (`rs.*`) cheat sheet
+  eval [script|cad|-] Execute a Rhino Python / JS script (or convert an imported CAD file)
+  render <file|->     Render a 2x SSAA Studio PNG preview (--out preview.png --view quad)
+  draw <file|->       Generate a 4-view HLR dimensioned vector SVG blueprint (--out part.svg)
+  lint <file|->       Run manifold & multi-part assembly contact-graph lint
+  inspect <file|->    Inspect scene objects, NURBS definitions, and exact Gauss mass properties
+  spec                Print compact (~520-token) LLM `rhinoscriptsyntax` (`rs.*`) cheat sheet
   mcp                 Start JSON-RPC 2.0 stdio Model Context Protocol (MCP) server
 
-EVAL / EXPORT OPTIONS:
+EVAL / IMPORT / EXPORT OPTIONS:
   -c, --code <CODE>       Inline Python or JavaScript modeling code
-  -o, --out <PATH>        Export by extension (.step, .stp, .glb, .stl, .obj, .svg, .png, .brep.json)
+      --import <PATH>     Import existing CAD/mesh file (.step, .stp, .3dm, .stl, .obj) before eval
+  -o, --out <PATH>        Export by extension (.step, .3dm, .3mf, .glb, .stl, .obj, .svg, .png, .brep.json)
       --step <PATH>       Export ISO 10303-21 AP214 .step file
+      --3dm <PATH>        Export Rhino openNURBS .3dm file
+      --3mf <PATH>        Export 3D Manufacturing Format .3mf multi-color archive
       --glb <PATH>        Export binary PBR glTF 2.0 .glb file
       --stl <PATH>        Export binary .stl mesh file
       --obj <PATH>        Export Wavefront .obj mesh/curve file
@@ -99,6 +105,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
 struct CliOpts {
     script_path: Option<String>,
     inline_code: Option<String>,
+    imports: Vec<PathBuf>,
     outputs: Vec<(PathBuf, Option<&'static str>)>,
     view: ViewKind,
     width: u32,
@@ -136,6 +143,9 @@ impl CliOpts {
                     std::process::exit(0);
                 }
                 "-c" | "--code" => opts.inline_code = Some(next_val(&mut i, a)?),
+                "--import" => {
+                    opts.imports.push(PathBuf::from(next_val(&mut i, a)?));
+                }
                 "-o" | "--out" => {
                     let p = resolve_output_path(&next_val(&mut i, a)?);
                     opts.outputs.push((p, None));
@@ -143,6 +153,14 @@ impl CliOpts {
                 "--step" => {
                     let p = resolve_output_path(&next_val(&mut i, a)?);
                     opts.outputs.push((p, Some("step")));
+                }
+                "--3dm" => {
+                    let p = resolve_output_path(&next_val(&mut i, a)?);
+                    opts.outputs.push((p, Some("3dm")));
+                }
+                "--3mf" => {
+                    let p = resolve_output_path(&next_val(&mut i, a)?);
+                    opts.outputs.push((p, Some("3mf")));
                 }
                 "--glb" => {
                     let p = resolve_output_path(&next_val(&mut i, a)?);
@@ -250,10 +268,70 @@ impl CliOpts {
     }
 }
 
-fn eval_into_session(opts: &CliOpts) -> Result<(Session, ceros_lang::RunResult, Option<String>), String> {
-    let (source, title) = opts.load_source()?;
+fn eval_into_session(opts: &CliOpts) -> Result<(Session, RunResult, Option<String>), String> {
     let mut session = Session::new();
-    let res = session.run_script(&source, false);
+    let mut imported_created: Vec<String> = Vec::new();
+    let mut imported_logs: Vec<String> = Vec::new();
+
+    for imp_path in &opts.imports {
+        let sum = import_file(&mut session.doc, imp_path, None).map_err(|e| e.to_string())?;
+        imported_created.extend(sum.imported);
+        for w in sum.warnings {
+            imported_logs.push(format!("import warning ({}): {w}", sum.path));
+        }
+    }
+
+    // If positional path is a `.step`/`.stp`/`.3dm`/`.stl`/`.obj` CAD/mesh file (and no `--code` is given),
+    // import it directly into the session without needing a wrapper Python/JS script!
+    if opts.inline_code.is_none() {
+        if let Some(path_str) = opts.script_path.as_deref() {
+            if path_str != "-" {
+                let p = Path::new(path_str);
+                if detect_import_format(p).is_some() {
+                    let sum = import_file(&mut session.doc, p, None).map_err(|e| e.to_string())?;
+                    imported_created.extend(sum.imported);
+                    for w in sum.warnings {
+                        imported_logs.push(format!("import warning ({}): {w}", sum.path));
+                    }
+                    let derived_title = opts.title.clone().or_else(|| {
+                        p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(ToString::to_string)
+                    });
+                    let synthetic = RunResult {
+                        ok: true,
+                        created: imported_created,
+                        deleted: Vec::new(),
+                        logs: imported_logs,
+                        value: None,
+                        rolled_back: false,
+                        error: None,
+                    };
+                    return Ok((session, synthetic, derived_title));
+                }
+            }
+        } else if !opts.imports.is_empty() {
+            let derived_title = opts.title.clone().or_else(|| {
+                opts.imports[0]
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string)
+            });
+            let synthetic = RunResult {
+                ok: true,
+                created: imported_created,
+                deleted: Vec::new(),
+                logs: imported_logs,
+                value: None,
+                rolled_back: false,
+                error: None,
+            };
+            return Ok((session, synthetic, derived_title));
+        }
+    }
+
+    let (source, title) = opts.load_source()?;
+    let mut res = session.run_script(&source, false);
     if !res.ok {
         if opts.json {
             println!(
@@ -273,6 +351,14 @@ fn eval_into_session(opts: &CliOpts) -> Result<(Session, ceros_lang::RunResult, 
             return Err(msg);
         }
         return Err("Script execution failed.".to_string());
+    }
+    if !imported_created.is_empty() {
+        imported_created.extend(res.created);
+        res.created = imported_created;
+    }
+    if !imported_logs.is_empty() {
+        imported_logs.extend(res.logs);
+        res.logs = imported_logs;
     }
     Ok((session, res, title))
 }
@@ -582,7 +668,11 @@ mod tests {
     #[test]
     fn cli_spec_is_compact_and_complete() {
         assert!(spec::CEROS_SPEC.contains("rs.FilletEdges"));
+        assert!(spec::CEROS_SPEC.contains("rs.ChamferEdges"));
+        assert!(spec::CEROS_SPEC.contains("rs.Shell"));
+        assert!(spec::CEROS_SPEC.contains("rs.AddSweep2"));
+        assert!(spec::CEROS_SPEC.contains("rs.AddThread"));
         assert!(spec::CEROS_SPEC.contains("rs.PlaceOn"));
-        assert!(spec::CEROS_SPEC.len() < 3600);
+        assert!(spec::CEROS_SPEC.len() < 4200);
     }
 }

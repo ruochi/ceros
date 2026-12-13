@@ -73,13 +73,19 @@ fn project_onto_surface(s: &NurbsSurface, p: Vec3, uv: Vec2) -> Vec2 {
         let b = dot(su, sv);
         let c = dot(sv, sv);
         let det = a * c - b * b;
-        if !(det.abs() > 1e-300) {
-            break;
-        }
         let f = dot(r, su);
         let g = dot(r, sv);
-        let du = (c * f - b * g) / det;
-        let dv = (a * g - b * f) / det;
+        let (du, dv) = if det.abs() > 1e-18 * (a * c).max(1e-24) {
+            ((c * f - b * g) / det, (a * g - b * f) / det)
+        } else if a >= c && a > 1e-24 {
+            // Polar singularity along `v` (e.g. center of revolved disk, cone apex, sphere pole): step along `u`.
+            (f / a, 0.0)
+        } else if c > 1e-24 {
+            // Polar singularity along `u`: step along `v`.
+            (0.0, g / c)
+        } else {
+            break;
+        };
         let nu = (u + du).clamp(u0, u1);
         let nv = (v + dv).clamp(v0, v1);
         let done =
@@ -136,7 +142,7 @@ fn prepare_face(s: &NurbsSurface, tol: f64) -> PreparedFace {
             max_divisions: None,
         },
     );
-    let mut samples = Vec::with_capacity(m.uvs.len() / 2);
+    let mut samples = Vec::with_capacity(m.uvs.len() / 2 + 9);
     for i in 0..(m.uvs.len() / 2) {
         let uv = [u0 + (m.uvs[i * 2] as f64) * du, v0 + (m.uvs[i * 2 + 1] as f64) * dv];
         let p = [
@@ -145,6 +151,17 @@ fn prepare_face(s: &NurbsSurface, tol: f64) -> PreparedFace {
             m.positions[i * 3 + 2] as f64,
         ];
         samples.push((p, uv));
+    }
+    // Always include non-singular interior `(u, v)` seeds across all 8 azimuths so revolved
+    // polar disks, cones, and spheres never get trapped on a 9-way tied pole vertex (`u = u0`).
+    for &fu in &[0.25, 0.5, 0.75] {
+        for k in 0..8 {
+            let fv = (k as f64 + 0.5) / 8.0;
+            if point_in_region([fu, fv], &norm_region) {
+                let uv = [u0 + fu * du, v0 + fv * dv];
+                samples.push((surface_point(&s.data, uv[0], uv[1]), uv));
+            }
+        }
     }
 
     fn refine_edge(
@@ -211,9 +228,18 @@ fn closest_on_prepared_face(f: &PreparedFace, p: Vec3) -> (Vec3, Vec2, f64) {
         .map(|(i, &(sp, _))| (i, length(sub(sp, p))))
         .collect();
     near.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    for &(si, _) in near.iter().take(3) {
+    let mut tried_pts: Vec<Vec3> = Vec::with_capacity(4);
+    for &(si, _) in &near {
+        let sp = f.samples[si].0;
+        if tried_pts.iter().any(|&q| length(sub(sp, q)) <= 1e-9) {
+            continue;
+        }
+        tried_pts.push(sp);
         let uv = project_onto_surface(&f.s, p, f.samples[si].1);
         if !f.inside(uv) {
+            if tried_pts.len() >= 4 {
+                break;
+            }
             continue;
         }
         let q = surface_point(&f.s.data, uv[0], uv[1]);
@@ -222,6 +248,9 @@ fn closest_on_prepared_face(f: &PreparedFace, p: Vec3) -> (Vec3, Vec2, f64) {
             best_pt = q;
             best_uv = uv;
             best_d = d;
+        }
+        if tried_pts.len() >= 4 {
+            break;
         }
     }
 

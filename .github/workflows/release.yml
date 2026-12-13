@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-binaries:
+    name: Build CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive_ext: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive_ext: tar.gz
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build -p ceros-cli --release --target ${{ matrix.target }}
+
+      - name: Smoke test native binary
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/ceros"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            BIN="${BIN}.exe"
+          fi
+          "$BIN" --version
+          "$BIN" spec > /dev/null
+
+      - name: Package archive (Unix)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/ceros" stage/
+          cp LICENSE README.md SKILL.md llms.txt stage/
+          tar -C stage -czf "dist/ceros-${{ matrix.target }}.tar.gz" .
+
+      - name: Package archive (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/ceros.exe" stage/
+          Copy-Item LICENSE, README.md, SKILL.md, llms.txt stage/
+          Compress-Archive -Path "stage/*" -DestinationPath "dist/ceros-${{ matrix.target }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-wasm-npm:
+    name: Build Universal WASM & npm Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32-unknown-unknown
+
+      - name: Build ceros_wasm.wasm and run Node 22 SDK/CLI/MCP tests
+        run: |
+          node npm/scripts/build.mjs
+          node npm/test.mjs
+
+      - name: Pack zero-install npm tarball (ceros-npm-wasm.tgz)
+        run: |
+          mkdir -p dist
+          cd npm
+          PKG_TGZ="$(npm pack --silent)"
+          mv "$PKG_TGZ" ../dist/ceros-npm-wasm.tgz
+          cp wasm/ceros_wasm.wasm ../dist/ceros_wasm.wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-npm-package
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-binaries, build-wasm-npm]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          ls -lh
+          sha256sum ceros-* ceros_wasm.wasm > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ceros-release-bundle
+          path: release-assets/*
+
+      - name: Create / Update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/ceros-*.tar.gz
+            release-assets/ceros-*.zip
+            release-assets/ceros-npm-wasm.tgz
+            release-assets/ceros_wasm.wasm
+            release-assets/SHA256SUMS.txt

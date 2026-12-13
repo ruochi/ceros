@@ -3,6 +3,7 @@
 pub mod arc;
 pub mod arrange;
 pub mod basis;
+pub mod bvh;
 pub mod construct;
 pub mod curve;
 pub mod errors;
@@ -39,13 +40,14 @@ pub use xform::Xform;
 // New module highlights re-exported at crate root for convenience
 pub use arc::{arc_3pt, circle_3pt, circumcircle, make_arc, make_circle, make_circular_arc, make_ellipse};
 pub use arrange::{arrange_regions, classify_nested_loops, split_region, split_region_default};
+pub use bvh::{point_triangle_dist_sq, BvhNode, TriBvh};
 pub use construct::{
     bilinear_surface, box_from_bounds, box_surfaces, cone_surfaces, cone_surfaces_between_points,
     control_point_curve, cylinder_surfaces, extrude_along, extrude_straight, extrude_to_point,
-    line_curve, loft, nurbs_curve_from_points, nurbs_surface_from_points, pipe, pipe_data,
-    plane_surface, polyline_curve, rail_frames, rectangle_curve, revolve, ruled_surface,
-    sphere_surface, srf_4pt, sweep1, torus_surface, Frame, LoftOptions, LoftStyle, PipeOutput,
-    Plane,
+    helix_curve, line_curve, loft, nurbs_curve_from_points, nurbs_surface_from_points, pipe,
+    pipe_data, plane_surface, polyline_curve, rail_frames, rectangle_curve, revolve, ruled_surface,
+    sphere_surface, srf_4pt, sweep1, sweep2, thread_surfaces, torus_surface, Frame, LoftOptions,
+    LoftStyle, PipeOutput, Plane,
 };
 pub use fillet::{
     common_plane, curve_fillet_points, fillet_curves, fillet_surface_from_spine, fillet_surfaces,

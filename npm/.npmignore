@@ -1,0 +1,4 @@
+test.mjs
+scripts/
+*.tgz
+node_modules/

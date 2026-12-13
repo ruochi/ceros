@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use crate::arc::make_arc;
 use crate::curve::{curve_derivs, curve_domain, curve_point, CurveData};
 use crate::errors::{fail, fail_hint, NurbsResult};
-use crate::interp::{averaged_knots, interpolate, section_params, ParamStyle};
+use crate::interp::{averaged_knots, interp_curve_styled, interpolate, section_params, ParamStyle};
 use crate::knot_ops::{clamp_curve, clamp_surface, make_curves_compatible};
 use crate::knots::{
     clamped_uniform_knots, distinct_knots, knot_spans, normalize_knot_input, validate_knots,
@@ -1271,4 +1271,527 @@ pub fn box_from_bounds(min: Vec3, max: Vec3) -> NurbsResult<Vec<SurfaceData>> {
         [lo[0], hi[1], hi[2]],
     ];
     Ok(box_surfaces(&corners))
+}
+
+// ---------------------------------------------------------------- Sweep2, Helix, and ISO Metric Thread
+
+/// Two-rail NURBS sweep (`sweep2`): sweeps one or more cross-section `shapes` synchronously
+/// along `rail1` and `rail2`, scaling local chord width proportionally to `|P2(s) - P1(s)|`
+/// while maintaining smooth orthogonal height frames along the sweep.
+pub fn sweep2(
+    rail1: &CurveData,
+    rail2: &CurveData,
+    shapes: &[CurveData],
+    closed: bool,
+) -> NurbsResult<SurfaceData> {
+    if shapes.is_empty() {
+        return fail("TOO_FEW_CURVES", "sweep2: at least one cross-section shape curve is required.");
+    }
+
+    let compat = make_curves_compatible(shapes);
+    let [r1_a, r1_b] = curve_domain(rail1);
+    let [r2_a, r2_b] = curve_domain(rail2);
+    if (r1_b - r1_a).abs() < 1e-14 || (r2_b - r2_a).abs() < 1e-14 {
+        return fail("DEGENERATE", "sweep2: rail curves must have non-zero parameter domain.");
+    }
+
+    #[derive(Clone, Copy)]
+    struct TwoRailFrame {
+        s: f64,
+        o: Vec3,
+        x: Vec3,
+        y: Vec3,
+        z: Vec3,
+        width: f64,
+    }
+
+    let spans1 = knot_spans(&rail1.knots, rail1.degree).len();
+    let spans2 = knot_spans(&rail2.knots, rail2.degree).len();
+    let n_stations = (spans1.max(spans2) * 8)
+        .clamp(24, 96)
+        .max(compat.len() * 6);
+
+    // If `closed` is true, loft appends section[0] automatically, so sample [0, 1) in `n_stations` steps;
+    // otherwise sample [0, 1] inclusive in `n_stations` steps.
+    let denom = if closed {
+        n_stations as f64
+    } else {
+        (n_stations - 1) as f64
+    };
+
+    let build_raw_at = |s: f64, prev_x: Option<Vec3>, prev_z: Option<Vec3>| -> TwoRailFrame {
+        let t1 = r1_a + s * (r1_b - r1_a);
+        let t2 = r2_a + s * (r2_b - r2_a);
+        let d1 = curve_derivs(rail1, t1, 1);
+        let d2 = curve_derivs(rail2, t2, 1);
+        let p1 = d1[0];
+        let p2 = d2[0];
+        let chord = sub(p2, p1);
+        let w = length(chord);
+
+        let mut tan = normalize(add(normalize(d1[1]), normalize(d2[1])));
+        if length(tan) < 0.5 {
+            tan = normalize(d1[1]);
+        }
+        if length(tan) < 0.5 {
+            tan = [0.0, 0.0, 1.0];
+        }
+
+        let x = if w > 1e-10 {
+            scale(chord, 1.0 / w)
+        } else if let Some(px) = prev_x {
+            let proj = sub(px, scale(tan, dot(px, tan)));
+            if length(proj) > 0.5 {
+                normalize(proj)
+            } else {
+                perpendicular(tan)
+            }
+        } else {
+            perpendicular(tan)
+        };
+
+        // Forward sweep axis `y` orthogonalized to chord `x`; height normal `z = x × y` orthogonal to both!
+        let mut y_raw = sub(tan, scale(x, dot(tan, x)));
+        if length(y_raw) < 1e-9 {
+            y_raw = if let Some(pz) = prev_z {
+                cross(pz, x)
+            } else {
+                perpendicular(x)
+            };
+        }
+        let mut y = normalize(y_raw);
+        let mut z = normalize(cross(x, y));
+        if let Some(pz) = prev_z {
+            if dot(z, pz) < 0.0 {
+                z = scale(z, -1.0);
+                y = scale(y, -1.0);
+            }
+        }
+
+        TwoRailFrame {
+            s,
+            o: p1,
+            x,
+            y,
+            z,
+            width: w,
+        }
+    };
+
+    let mut frames = Vec::with_capacity(n_stations);
+    let mut prev_x: Option<Vec3> = None;
+    let mut prev_z: Option<Vec3> = None;
+    for idx in 0..n_stations {
+        let s = (idx as f64) / denom;
+        let fr = build_raw_at(s, prev_x, prev_z);
+        prev_x = Some(fr.x);
+        prev_z = Some(fr.z);
+        frames.push(fr);
+    }
+
+    let ref_width = frames
+        .iter()
+        .map(|f| f.width)
+        .fold(0.0_f64, f64::max);
+    if ref_width < 1e-10 {
+        return fail("DEGENERATE", "sweep2: rail1 and rail2 coincide everywhere.");
+    }
+
+    // Determine reference station `s_k` along rail1 for each input shape curve.
+    let m = compat.len();
+    let mut shape_s: Vec<f64> = compat
+        .iter()
+        .map(|c| {
+            let p_start = from_homogeneous(c.cv[0]);
+            let t_near = curve_closest_param(rail1, p_start);
+            ((t_near - r1_a) / (r1_b - r1_a)).clamp(0.0, 1.0)
+        })
+        .collect();
+
+    if m > 1 {
+        let strictly_increasing = shape_s.windows(2).all(|w| w[1] > w[0] + 1e-4);
+        if !strictly_increasing {
+            shape_s = (0..m)
+                .map(|k| {
+                    if closed {
+                        (k as f64) / (m as f64)
+                    } else {
+                        (k as f64) / ((m - 1) as f64)
+                    }
+                })
+                .collect();
+        }
+    }
+
+    // Interpolate frame at an arbitrary `s` to express each shape in its own local coordinates.
+    let frame_at_s = |s_target: f64| -> TwoRailFrame {
+        let mut best_idx = 0usize;
+        let mut best_d = f64::INFINITY;
+        for (i, fr) in frames.iter().enumerate() {
+            let d = (fr.s - s_target).abs();
+            if d < best_d {
+                best_d = d;
+                best_idx = i;
+            }
+        }
+        let near = frames[best_idx];
+        build_raw_at(s_target, Some(near.x), Some(near.z))
+    };
+
+    // Local coordinates `(x_norm, y_local, z_local, weight)` for each control point of each shape.
+    let local_shapes: Vec<Vec<[f64; 4]>> = compat
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            let fr = frame_at_s(shape_s[k]);
+            let w_denom = if fr.width > 1e-10 {
+                fr.width
+            } else {
+                ref_width
+            };
+            c.cv.iter()
+                .map(|&h| {
+                    let pt = from_homogeneous(h);
+                    let rel = sub(pt, fr.o);
+                    let xn = dot(rel, fr.x) / w_denom;
+                    let yl = dot(rel, fr.y);
+                    let zl = dot(rel, fr.z);
+                    [xn, yl, zl, h[3]]
+                })
+                .collect()
+        })
+        .collect();
+
+    let n_cv = compat[0].cv.len();
+    let blend_local = |s: f64| -> Vec<[f64; 4]> {
+        if m == 1 {
+            return local_shapes[0].clone();
+        }
+        if closed {
+            // Wrap around `[s_0, ..., s_{m-1}, s_0 + 1.0]`
+            let mut ext_s = shape_s.clone();
+            ext_s.push(shape_s[0] + 1.0);
+            let mut s_adj = s;
+            if s_adj < ext_s[0] {
+                s_adj += 1.0;
+            }
+            let mut seg = 0usize;
+            while seg + 2 < ext_s.len() && ext_s[seg + 1] < s_adj {
+                seg += 1;
+            }
+            let span = (ext_s[seg + 1] - ext_s[seg]).max(1e-12);
+            let f = ((s_adj - ext_s[seg]) / span).clamp(0.0, 1.0);
+            let a = &local_shapes[seg % m];
+            let b = &local_shapes[(seg + 1) % m];
+            return (0..n_cv)
+                .map(|i| {
+                    [
+                        a[i][0] + (b[i][0] - a[i][0]) * f,
+                        a[i][1] + (b[i][1] - a[i][1]) * f,
+                        a[i][2] + (b[i][2] - a[i][2]) * f,
+                        a[i][3] + (b[i][3] - a[i][3]) * f,
+                    ]
+                })
+                .collect();
+        }
+
+        if s <= shape_s[0] {
+            return local_shapes[0].clone();
+        }
+        if s >= shape_s[m - 1] {
+            return local_shapes[m - 1].clone();
+        }
+        let mut seg = 0usize;
+        while seg + 2 < m && shape_s[seg + 1] < s {
+            seg += 1;
+        }
+        let span = (shape_s[seg + 1] - shape_s[seg]).max(1e-12);
+        let f = ((s - shape_s[seg]) / span).clamp(0.0, 1.0);
+        let a = &local_shapes[seg];
+        let b = &local_shapes[seg + 1];
+        (0..n_cv)
+            .map(|i| {
+                [
+                    a[i][0] + (b[i][0] - a[i][0]) * f,
+                    a[i][1] + (b[i][1] - a[i][1]) * f,
+                    a[i][2] + (b[i][2] - a[i][2]) * f,
+                    a[i][3] + (b[i][3] - a[i][3]) * f,
+                ]
+            })
+            .collect()
+    };
+
+    let sections: Vec<CurveData> = frames
+        .iter()
+        .map(|fr| {
+            let loc = blend_local(fr.s);
+            let cv = loc
+                .into_iter()
+                .map(|[xn, yl, zl, w]| {
+                    let pt = add(
+                        fr.o,
+                        add(
+                            scale(fr.x, xn * fr.width),
+                            add(scale(fr.y, yl), scale(fr.z, zl)),
+                        ),
+                    );
+                    to_homogeneous(pt, w)
+                })
+                .collect();
+            CurveData {
+                degree: compat[0].degree,
+                knots: compat[0].knots.clone(),
+                cv,
+            }
+        })
+        .collect();
+
+    loft(
+        &sections,
+        LoftOptions {
+            style: LoftStyle::Chord,
+            degree: 3,
+            closed,
+        },
+    )
+}
+
+/// Smooth cubic interpolated NURBS helix or tapered spiral along `axis_dir` from `axis_start`.
+///
+/// Uses `>= 24 * |turns|` sample points so radial deviation from an ideal cylindrical/conical
+/// helix is well below `1e-4 * radius`.
+pub fn helix_curve(
+    axis_start: Vec3,
+    axis_dir: Vec3,
+    height: f64,
+    turns: f64,
+    radius0: f64,
+    radius1: f64,
+) -> NurbsResult<CurveData> {
+    if !is_finite_vec3(axis_start) || !is_finite_vec3(axis_dir) {
+        return fail("NON_FINITE", "helix_curve: axis_start and axis_dir must be finite.");
+    }
+    let pl = Plane::from_normal(axis_start, axis_dir)?;
+    if !height.is_finite() || !turns.is_finite() || turns.abs() < 1e-9 {
+        return fail(
+            "BAD_TURNS",
+            format!("helix_curve: turns must be finite and non-zero, got {turns}."),
+        );
+    }
+    if !radius0.is_finite()
+        || !radius1.is_finite()
+        || radius0 < 0.0
+        || radius1 < 0.0
+        || (radius0 == 0.0 && radius1 == 0.0)
+    {
+        return fail(
+            "BAD_RADIUS",
+            format!("helix_curve: radii must be finite, >= 0, and not both 0 (got {radius0}, {radius1})."),
+        );
+    }
+    if height.abs() < 1e-12 && (radius1 - radius0).abs() < 1e-12 && turns.abs() > 1.0 {
+        return fail(
+            "COINCIDENT_TURNS",
+            "helix_curve: zero height with equal start/end radii and > 1 turn overlaps itself.",
+        );
+    }
+
+    let n_samples = ((24.0 * turns.abs()).ceil() as usize + 1).max(17);
+    let mut pts = Vec::with_capacity(n_samples);
+    let denom = (n_samples - 1) as f64;
+    for i in 0..n_samples {
+        let u = (i as f64) / denom;
+        let theta = 2.0 * PI * turns * u;
+        let r = radius0 + (radius1 - radius0) * u;
+        let z = height * u;
+        let (s, c) = theta.sin_cos();
+        pts.push(pl.point_at(r * c, r * s, z));
+    }
+
+    interp_curve_styled(&pts, 3, ParamStyle::Chord)
+}
+
+/// Evaluate smoothed ISO metric 60° trapezoidal thread radius at normalized helical phase `phi in [0, 1)`.
+fn iso_thread_radius(phi_raw: f64, r_min: f64, r_maj: f64) -> f64 {
+    let phi = phi_raw.rem_euclid(1.0);
+    let depth = r_maj - r_min;
+    // ISO 68-1 profile fractions across one pitch period:
+    //   [0.0000, 0.1250]: crest truncation (H/8 -> p/8 wide at major diameter)
+    //   [0.1250, 0.4375]: 60° flank descending to minor diameter (5/16 p)
+    //   [0.4375, 0.6875]: root truncation (H/4 -> p/4 wide at minor diameter)
+    //   [0.6875, 1.0000]: 60° flank ascending to major diameter (5/16 p)
+    // Smooth cosine transitions over `blend` eliminate slope discontinuities / spline ringing.
+    let smooth_ramp = |t: f64| -> f64 {
+        let x = t.clamp(0.0, 1.0);
+        // Blend outer 12% of ramp into flat with C1 Hermite fillet, linear 60° flank across middle 76%.
+        let b = 0.12;
+        if x < b {
+            0.5 * (x * x) / (b * (1.0 - b))
+        } else if x > 1.0 - b {
+            1.0 - 0.5 * ((1.0 - x) * (1.0 - x)) / (b * (1.0 - b))
+        } else {
+            (x - 0.5 * b) / (1.0 - b)
+        }
+    };
+
+    let f = if phi < 0.125 {
+        1.0
+    } else if phi < 0.4375 {
+        1.0 - smooth_ramp((phi - 0.125) / 0.3125)
+    } else if phi < 0.6875 {
+        0.0
+    } else {
+        smooth_ramp((phi - 0.6875) / 0.3125)
+    };
+    r_min + depth * f
+}
+
+/// Watertight closed solid ISO-metric 60° helical V-thread (`[helical_side, bottom_cap, top_cap]`).
+///
+/// Every horizontal cross-section is parameterized in rotating helical phase coordinates so the
+/// bottom (`z = 0`) and top (`z = height`) boundaries lie strictly in flat planes and share exact
+/// NURBS knot vectors and control points with their planar polar end caps (`0` naked edges, outward normals).
+/// When `internal == true`, enlarges the outer major radius by `+0.05 * pitch` for clean tap boolean subtraction.
+pub fn thread_surfaces(
+    origin: Vec3,
+    axis_dir: Vec3,
+    major_radius: f64,
+    pitch: f64,
+    height: f64,
+    internal: bool,
+) -> NurbsResult<Vec<SurfaceData>> {
+    if !is_finite_vec3(origin) || !is_finite_vec3(axis_dir) {
+        return fail("NON_FINITE", "thread_surfaces: origin and axis_dir must be finite.");
+    }
+    let pl = Plane::from_normal(origin, axis_dir)?;
+    if !(major_radius > 0.0 && major_radius.is_finite()) {
+        return fail(
+            "BAD_RADIUS",
+            format!("thread_surfaces: major_radius must be > 0, got {major_radius}."),
+        );
+    }
+    if !(pitch > 0.0 && pitch.is_finite()) {
+        return fail(
+            "BAD_PITCH",
+            format!("thread_surfaces: pitch must be > 0, got {pitch}."),
+        );
+    }
+    if !(height > 0.0 && height.is_finite()) {
+        return fail(
+            "BAD_HEIGHT",
+            format!("thread_surfaces: height must be > 0, got {height}."),
+        );
+    }
+
+    let h_fund = (3.0_f64.sqrt() * 0.5) * pitch; // 0.8660254 * pitch
+    let thread_depth = (5.0 / 8.0) * h_fund; // 0.5412659 * pitch
+    if major_radius <= thread_depth * 1.15 {
+        return fail_hint(
+            "PITCH_TOO_LARGE",
+            format!(
+                "thread_surfaces: pitch {pitch} is too coarse for major_radius {major_radius} (thread depth {thread_depth:.4})."
+            ),
+            "Use a smaller pitch or larger major_radius (e.g. major_radius >= 0.75 * pitch).",
+        );
+    }
+
+    let r_maj = if internal {
+        major_radius + 0.05 * pitch
+    } else {
+        major_radius
+    };
+    let r_min = major_radius - thread_depth;
+
+    // 1. Fit the closed planar `z = 0` cross-section in rotating helical angle `psi in [0, 2π]`.
+    let n_u = 57usize; // 56 intervals around 2π -> exact endpoints & smooth flanks
+    let mut base_pts_2d = Vec::with_capacity(n_u);
+    for i in 0..n_u {
+        let u = if i + 1 == n_u {
+            1.0
+        } else {
+            (i as f64) / ((n_u - 1) as f64)
+        };
+        let psi = 2.0 * PI * u;
+        let phi = (-u).rem_euclid(1.0);
+        let r = iso_thread_radius(phi, r_min, r_maj);
+        let (s, c) = psi.sin_cos();
+        base_pts_2d.push([r * c, r * s]);
+    }
+    // Enforce exact closure at `i = n_u - 1`.
+    base_pts_2d[n_u - 1] = base_pts_2d[0];
+
+    let u_params: Vec<f64> = (0..n_u).map(|i| (i as f64) / ((n_u - 1) as f64)).collect();
+    let knots_u = averaged_knots(&u_params, 3);
+    // Solve 2D control points `(cx_i, cy_i)` in the local XY plane so rigid rotation by `alpha(z)` is exact!
+    let rows_2d: Vec<Vec<f64>> = base_pts_2d.iter().map(|p| vec![p[0], p[1]]).collect();
+    let mut cv_2d = interpolate(&rows_2d, 3, &u_params, &knots_u)?;
+    cv_2d[n_u - 1] = cv_2d[0].clone();
+
+    // 2. Rotate & translate `cv_2d` along `z in [0, height]` and loft along `v`.
+    let turns = height / pitch;
+    let n_v = ((20.0 * turns).ceil() as usize + 1).max(9);
+    let mut sections = Vec::with_capacity(n_v);
+    for j in 0..n_v {
+        let vf = (j as f64) / ((n_v - 1) as f64);
+        let z = height * vf;
+        let alpha = 2.0 * PI * (z / pitch);
+        let (sa, ca) = alpha.sin_cos();
+        let mut cv = Vec::with_capacity(n_u);
+        for item in &cv_2d {
+            let x_loc = item[0] * ca - item[1] * sa;
+            let y_loc = item[0] * sa + item[1] * ca;
+            cv.push(to_homogeneous(pl.point_at(x_loc, y_loc, z), 1.0));
+        }
+        cv[n_u - 1] = cv[0];
+        sections.push(CurveData {
+            degree: 3,
+            knots: knots_u.clone(),
+            cv,
+        });
+    }
+
+    let mut side = loft(
+        &sections,
+        LoftOptions {
+            style: LoftStyle::Uniform,
+            degree: 3,
+            closed: false,
+        },
+    )?;
+    // Guarantee bit-for-bit seam closure across every `v` column.
+    let v_count = side.cv[0].len();
+    for j in 0..v_count {
+        side.cv[n_u - 1][j] = side.cv[0][j];
+    }
+
+    // 3. Build exact matching planar polar end caps at `v = 0` (`z = 0`, normal `-z_axis`)
+    //    and `v = last` (`z = height`, normal `+z_axis`).
+    let bottom_rim = CurveData {
+        degree: side.degree_u,
+        knots: side.knots_u.clone(),
+        cv: (0..n_u).map(|i| side.cv[i][0]).collect(),
+    };
+    let bottom_center = CurveData {
+        degree: side.degree_u,
+        knots: side.knots_u.clone(),
+        cv: vec![to_homogeneous(origin, 1.0); n_u],
+    };
+    // `u` = +e_theta, `v` = center -> rim (+e_r) => Su × Sv = +e_theta × +e_r = -z_axis (outward bottom).
+    let bottom_cap = ruled_surface(&bottom_center, &bottom_rim)?;
+
+    let top_origin = pl.point_at(0.0, 0.0, height);
+    let top_rim = CurveData {
+        degree: side.degree_u,
+        knots: side.knots_u.clone(),
+        cv: (0..n_u).map(|i| side.cv[i][v_count - 1]).collect(),
+    };
+    let top_center = CurveData {
+        degree: side.degree_u,
+        knots: side.knots_u.clone(),
+        cv: vec![to_homogeneous(top_origin, 1.0); n_u],
+    };
+    // `u` = +e_theta, `v` = rim -> center (-e_r) => Su × Sv = +e_theta × -e_r = +z_axis (outward top).
+    let top_cap = ruled_surface(&top_rim, &top_center)?;
+
+    Ok(vec![side, bottom_cap, top_cap])
 }

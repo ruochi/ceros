@@ -1,0 +1,64 @@
+name: Deploy Web Playground to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-playground:
+    name: Build WASM & Stage Playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pages-wasm32
+
+      - name: Compile ceros_wasm.wasm and stage into docs/playground
+        run: |
+          node npm/scripts/build.mjs --stage-playground
+          touch docs/playground/.nojekyll
+          ls -lh docs/playground
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Playground Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/playground
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: build-playground
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

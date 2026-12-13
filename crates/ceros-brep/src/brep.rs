@@ -5,20 +5,24 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ceros_core::arrange::split_region_default;
-use ceros_core::construct::{bilinear_surface, Plane};
-use ceros_core::errors::{fail_hint, NurbsResult};
+use ceros_core::bvh::TriBvh;
+use ceros_core::construct::{bilinear_surface, extrude_straight, Plane};
+use ceros_core::curve::CurveData;
+use ceros_core::errors::{fail, fail_hint, NurbsResult};
 use ceros_core::geom2d::{
     closest_on_loop, dist_to_region_boundary, interior_point, map_region, orient, point_in_loop,
     point_in_region, region_area, segment_intersection, signed_area, Region,
 };
 use ceros_core::intersect::{intersect_surfaces, SsiBranch};
+use ceros_core::knot_ops::{split_curve_at_creases, transform_curve};
 use ceros_core::measure::surface_closest_param;
 use ceros_core::mesh_types::TessellateOptions;
 use ceros_core::tessellate::{surface_grid_params, tessellate_surface};
 use ceros_core::vec::{add, cross, dot, from_homogeneous, length, normalize, scale, sub, Vec2, Vec3};
+use ceros_core::xform::translation;
 use serde::{Deserialize, Serialize};
 
-use crate::objects::{copy_region, NurbsSurface};
+use crate::objects::{copy_region, curve_through, NurbsCurve, NurbsSurface};
 
 // ---------------------------------------------------------------- Regions & Normalization
 
@@ -96,27 +100,22 @@ pub struct Piece {
     pub uv_b: Vec<Vec2>,
 }
 
-fn crossing_fraction(p: Vec2, q: Vec2, r: &Region) -> f64 {
-    let mut best = 0.5;
-    let mut best_dist = f64::INFINITY;
-    let target_end = if point_in_region(p, r) { 1.0 } else { 0.0 };
+fn collect_region_crossings(p: Vec2, q: Vec2, r: &Region, out: &mut Vec<f64>) {
     for loop_pts in std::iter::once(&r.outer).chain(r.holes.iter()) {
         for i in 0..loop_pts.len() {
             if let Some((ht, _)) =
                 segment_intersection(p, q, loop_pts[i], loop_pts[(i + 1) % loop_pts.len()])
             {
-                let d = (ht - target_end).abs();
-                if d < best_dist {
-                    best_dist = d;
-                    best = ht;
+                if ht > 1e-9 && ht < 1.0 - 1e-9 {
+                    out.push(ht);
                 }
             }
         }
     }
-    best
 }
 
-/// Keep the segments of `br` that lie inside both `a` and `b`'s trim regions.
+/// Keep the segments of `br` that lie inside both `a` and `b`'s trim regions,
+/// splitting accurately at every trim boundary crossing of either face.
 pub fn clip_branch(br: &SsiBranch, a: &NurbsSurface, b: &NurbsSurface) -> Vec<Piece> {
     if !a.is_trimmed() && !b.is_trimmed() {
         return vec![Piece {
@@ -132,68 +131,92 @@ pub fn clip_branch(br: &SsiBranch, a: &NurbsSurface, b: &NurbsSurface) -> Vec<Pi
     let nra = map_region(&ra, |p| na.to(p));
     let nrb = map_region(&rb, |p| nb.to(p));
 
-    let inside = |i: usize| -> bool {
-        let pa = na.to(br.uv_a[i]);
-        let pb = nb.to(br.uv_b[i]);
+    let in_both = |pa: Vec2, pb: Vec2| -> bool {
         (point_in_region(pa, &nra) || dist_to_region_boundary(pa, &nra) < 1e-9)
             && (point_in_region(pb, &nrb) || dist_to_region_boundary(pb, &nrb) < 1e-9)
     };
 
     let mut pieces: Vec<Piece> = Vec::new();
     let n = br.points.len();
-    if n == 0 {
+    if n < 2 {
         return pieces;
     }
-    let mut prev_in = inside(0);
-    let mut cur: Option<Piece> = if prev_in {
-        Some(Piece {
-            pts: vec![br.points[0]],
-            uv_a: vec![br.uv_a[0]],
-            uv_b: vec![br.uv_b[0]],
-        })
-    } else {
-        None
-    };
+
+    let mut cur: Option<Piece> = None;
+    let mut ts: Vec<f64> = Vec::with_capacity(8);
+    let mut ended_at_one = false;
 
     for i in 1..n {
-        let now_in = inside(i);
-        if now_in != prev_in {
-            let fa = crossing_fraction(na.to(br.uv_a[i - 1]), na.to(br.uv_a[i]), &nra);
-            let fb = crossing_fraction(nb.to(br.uv_b[i - 1]), nb.to(br.uv_b[i]), &nrb);
-            let in_a0 = point_in_region(na.to(br.uv_a[i - 1]), &nra);
-            let in_a1 = point_in_region(na.to(br.uv_a[i]), &nra);
-            let f = if in_a0 != in_a1 { fa } else { fb };
-            let p = lerp3(br.points[i - 1], br.points[i], f);
-            let ua = lerp2(br.uv_a[i - 1], br.uv_a[i], f);
-            let ub = lerp2(br.uv_b[i - 1], br.uv_b[i], f);
-            if now_in {
-                cur = Some(Piece {
-                    pts: vec![p],
-                    uv_a: vec![ua],
-                    uv_b: vec![ub],
-                });
-            } else if let Some(mut c) = cur.take() {
-                c.pts.push(p);
-                c.uv_a.push(ua);
-                c.uv_b.push(ub);
-                if c.pts.len() >= 2 {
-                    pieces.push(c);
+        let pa0 = na.to(br.uv_a[i - 1]);
+        let pa1 = na.to(br.uv_a[i]);
+        let pb0 = nb.to(br.uv_b[i - 1]);
+        let pb1 = nb.to(br.uv_b[i]);
+
+        ts.clear();
+        ts.push(0.0);
+        ts.push(1.0);
+        if a.is_trimmed() {
+            collect_region_crossings(pa0, pa1, &nra, &mut ts);
+        }
+        if b.is_trimmed() {
+            collect_region_crossings(pb0, pb1, &nrb, &mut ts);
+        }
+        ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Deduplicate closely spaced crossing fractions.
+        let mut uniq: Vec<f64> = Vec::with_capacity(ts.len());
+        for &t in &ts {
+            if uniq.last().is_none_or(|&prev| t - prev > 1e-9) {
+                uniq.push(t);
+            }
+        }
+        if let Some(last) = uniq.last_mut() {
+            *last = 1.0;
+        }
+
+        for w in uniq.windows(2) {
+            let f0 = w[0];
+            let f1 = w[1];
+            if f1 - f0 <= 1e-9 {
+                continue;
+            }
+            let fm = 0.5 * (f0 + f1);
+            let sub_in = in_both(lerp2(pa0, pa1, fm), lerp2(pb0, pb1, fm));
+            if sub_in {
+                let p1 = lerp3(br.points[i - 1], br.points[i], f1);
+                let ua1 = lerp2(br.uv_a[i - 1], br.uv_a[i], f1);
+                let ub1 = lerp2(br.uv_b[i - 1], br.uv_b[i], f1);
+                if let Some(ref mut c) = cur {
+                    c.pts.push(p1);
+                    c.uv_a.push(ua1);
+                    c.uv_b.push(ub1);
+                } else {
+                    let p0 = lerp3(br.points[i - 1], br.points[i], f0);
+                    let ua0 = lerp2(br.uv_a[i - 1], br.uv_a[i], f0);
+                    let ub0 = lerp2(br.uv_b[i - 1], br.uv_b[i], f0);
+                    cur = Some(Piece {
+                        pts: vec![p0, p1],
+                        uv_a: vec![ua0, ua1],
+                        uv_b: vec![ub0, ub1],
+                    });
+                }
+                ended_at_one = (1.0 - f1).abs() <= 1e-9 && i + 1 == n;
+            } else {
+                ended_at_one = false;
+                if let Some(c) = cur.take() {
+                    if c.pts.len() >= 2 {
+                        pieces.push(c);
+                    }
                 }
             }
         }
-        if now_in {
-            if let Some(ref mut c) = cur {
-                c.pts.push(br.points[i]);
-                c.uv_a.push(br.uv_a[i]);
-                c.uv_b.push(br.uv_b[i]);
-            }
-        }
-        prev_in = now_in;
     }
 
     if let Some(c) = cur {
         if c.pts.len() >= 2 {
-            if br.closed && !pieces.is_empty() && prev_in && inside(0) {
+            let starts_at_zero = !pieces.is_empty()
+                && length(sub(pieces[0].pts[0], br.points[0])) <= 1e-9;
+            if br.closed && starts_at_zero && ended_at_one {
                 let first = &pieces[0];
                 let mut merged_pts = c.pts;
                 merged_pts.extend_from_slice(&first.pts[1..]);
@@ -323,12 +346,13 @@ pub fn split_face(s: &NurbsSurface, cuts: &[Cut], tol: f64) -> Vec<NurbsSurface>
 
 // ---------------------------------------------------------------- Solid Mesh & Inside/Outside Tests
 
-/// Flat triangle soup (`9` `f64`s per triangle) and AABB for fast ray-parity inside/outside queries.
+/// Flat triangle soup (`9` `f64`s per triangle), AABB, and [`TriBvh`] for $O(\log N)$ ray-parity & distance queries.
 #[derive(Debug, Clone)]
 pub struct SolidMesh {
     pub tri: Vec<f64>,
     pub lo: Vec3,
     pub hi: Vec3,
+    pub bvh: TriBvh,
 }
 
 pub fn solid_mesh(faces: &[NurbsSurface], tolerance: Option<f64>) -> SolidMesh {
@@ -354,33 +378,13 @@ pub fn solid_mesh(faces: &[NurbsSurface], tolerance: Option<f64>) -> SolidMesh {
             hi[k] = hi[k].max(chunk[k]);
         }
     }
-    SolidMesh { tri, lo, hi }
+    let bvh = TriBvh::build(&tri);
+    SolidMesh { tri, lo, hi, bvh }
 }
 
+#[inline]
 fn ray_crossings(m: &SolidMesh, o: Vec3, d: Vec3, min_t: f64) -> usize {
-    let mut count = 0usize;
-    let t = &m.tri;
-    let mut i = 0usize;
-    while i + 8 < t.len() {
-        let e1 = [t[i + 3] - t[i], t[i + 4] - t[i + 1], t[i + 5] - t[i + 2]];
-        let e2 = [t[i + 6] - t[i], t[i + 7] - t[i + 1], t[i + 8] - t[i + 2]];
-        let p = cross(d, e2);
-        let det = dot(e1, p);
-        if det.abs() >= 1e-18 {
-            let inv = 1.0 / det;
-            let s = [o[0] - t[i], o[1] - t[i + 1], o[2] - t[i + 2]];
-            let u = dot(s, p) * inv;
-            if (0.0..=1.0).contains(&u) {
-                let q = cross(s, e1);
-                let v = dot(d, q) * inv;
-                if v >= 0.0 && u + v <= 1.0 && dot(e2, q) * inv > min_t {
-                    count += 1;
-                }
-            }
-        }
-        i += 9;
-    }
-    count
+    m.bvh.ray_crossings(&m.tri, o, d, min_t)
 }
 
 /// Ray-parity point-in-solid test voted over three skew directions.
@@ -1411,4 +1415,152 @@ pub fn cap_planar_holes_faces(faces: &[NurbsSurface], tol: f64) -> (Vec<NurbsSur
         orient_outward(&mut all);
     }
     (all, true)
+}
+
+// ---------------------------------------------------------------- Curve Projection & Plane Sectioning
+
+fn polylines_to_nurbs_curves(
+    raw_curves: &[Vec<Vec3>],
+    prefix: &str,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsCurve>> {
+    // Deduplicate near-identical raw intersection branches (e.g. along shared B-Rep edges).
+    let snap = tol * 10.0;
+    let mut unique: Vec<Vec<Vec3>> = Vec::new();
+    for c in raw_curves {
+        if c.len() < 2 {
+            continue;
+        }
+        let c0 = c[0];
+        let c1 = *c.last().unwrap();
+        let cm = c[c.len() / 2];
+        let is_dup = unique.iter().any(|u| {
+            let u0 = u[0];
+            let u1 = *u.last().unwrap();
+            let um = u[u.len() / 2];
+            let same_ends = (length(sub(c0, u0)) < snap && length(sub(c1, u1)) < snap)
+                || (length(sub(c0, u1)) < snap && length(sub(c1, u0)) < snap);
+            same_ends && length(sub(cm, um)) < snap
+        });
+        if !is_dup {
+            unique.push(c.clone());
+        }
+    }
+
+    let joined = join_polylines(&unique, tol);
+    let mut out = Vec::new();
+    for (idx, mut poly) in joined.into_iter().enumerate() {
+        let total_len: f64 = poly.windows(2).map(|w| length(sub(w[1], w[0]))).sum();
+        if !(total_len > tol) {
+            continue;
+        }
+        if poly.len() > 3 && length(sub(poly[0], *poly.last().unwrap())) < tol * 20.0 {
+            let start = poly[0];
+            *poly.last_mut().unwrap() = start;
+        }
+        out.push(curve_through(format!("{prefix}-{idx}"), &poly)?);
+    }
+    Ok(out)
+}
+
+/// Intersect (possibly trimmed) B-Rep `faces` with an infinite `plane`, chaining cross-face
+/// intersection polylines into smooth [`NurbsCurve`]s.
+pub fn section_faces_with_plane(
+    faces: &[NurbsSurface],
+    plane: &Plane,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsCurve>> {
+    if !(tol > 0.0 && tol.is_finite()) {
+        return fail("BAD_TOLERANCE", format!("section_faces_with_plane: invalid tolerance {tol}."));
+    }
+    if faces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut reach = 1.0_f64;
+    for f in faces {
+        for p in f.points() {
+            reach = reach.max(length(sub(p, plane.origin)) * 2.0 + 10.0);
+        }
+    }
+    let patch_data = bilinear_surface(
+        plane.point_at(-reach, -reach, 0.0),
+        plane.point_at(reach, -reach, 0.0),
+        plane.point_at(reach, reach, 0.0),
+        plane.point_at(-reach, reach, 0.0),
+    );
+    let cutter = NurbsSurface::new("section-plane", patch_data)?;
+    let fi = face_intersections(faces, &[cutter], tol)?;
+    polylines_to_nurbs_curves(&fi.curves, "section", tol)
+}
+
+/// Project a 3D NURBS `curve` onto (possibly trimmed) B-Rep `faces` along `±dir`, returning
+/// the projected curves chained smoothly across face boundaries.
+pub fn project_curve_to_faces(
+    curve: &CurveData,
+    faces: &[NurbsSurface],
+    dir: Vec3,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsCurve>> {
+    if !(tol > 0.0 && tol.is_finite()) {
+        return fail("BAD_TOLERANCE", format!("project_curve_to_faces: invalid tolerance {tol}."));
+    }
+    let d_unit = normalize(dir);
+    if length(d_unit) < 0.5 {
+        return fail(
+            "BAD_DIRECTION",
+            "project_curve_to_faces: projection direction vector must be non-zero.",
+        );
+    }
+    if faces.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for f in faces {
+        for p in f.points() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    for &h in &curve.cv {
+        let p = from_homogeneous(h);
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let span = (length(sub(hi, lo)) + 10.0) * 2.0;
+    let shift_xf = translation(scale(d_unit, -span));
+    let ext_vec = scale(d_unit, 2.0 * span);
+
+    // Split at G1 kinks (e.g. polyline corners) so each extruded curtain has smooth derivatives.
+    let smooth_pieces = split_curve_at_creases(curve);
+    let mut curtains = Vec::with_capacity(smooth_pieces.len());
+    for (idx, piece) in smooth_pieces.iter().enumerate() {
+        // Skip pieces completely parallel to `d_unit` (degenerate collapsed curtain).
+        let p0 = from_homogeneous(piece.cv[0]);
+        let max_perp = piece
+            .cv
+            .iter()
+            .map(|&h| {
+                let rel = sub(from_homogeneous(h), p0);
+                length(sub(rel, scale(d_unit, dot(rel, d_unit))))
+            })
+            .fold(0.0_f64, f64::max);
+        if max_perp <= tol * 0.1 {
+            continue;
+        }
+        let shifted = transform_curve(piece, &shift_xf);
+        let srf_data = extrude_straight(&shifted, ext_vec)?;
+        curtains.push(NurbsSurface::new(format!("proj-curtain-{idx}"), srf_data)?);
+    }
+    if curtains.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let fi = face_intersections(faces, &curtains, tol)?;
+    polylines_to_nurbs_curves(&fi.curves, "projected", tol)
 }

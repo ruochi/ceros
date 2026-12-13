@@ -133,70 +133,9 @@ fn aabbs_strictly_overlap(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3, mi
     (0..3).all(|k| max_a[k].min(max_b[k]) - min_a[k].max(min_b[k]) > min_depth)
 }
 
-/// Exact point-to-triangle Euclidean distance squared, immune to NURBS pole Jacobian singularities.
-fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
-    use ceros_core::vec::{add, dot};
-    let ab = sub(b, a);
-    let ac = sub(c, a);
-    let ap = sub(p, a);
-    let d1 = dot(ab, ap);
-    let d2 = dot(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return dot(ap, ap);
-    }
-    let bp = sub(p, b);
-    let d3 = dot(ab, bp);
-    let d4 = dot(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return dot(bp, bp);
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        let proj = add(a, scale(ab, v));
-        let d = sub(p, proj);
-        return dot(d, d);
-    }
-    let cp = sub(p, c);
-    let d5 = dot(ab, cp);
-    let d6 = dot(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return dot(cp, cp);
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        let proj = add(a, scale(ac, w));
-        let d = sub(p, proj);
-        return dot(d, d);
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let bc = sub(c, b);
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        let proj = add(b, scale(bc, w));
-        let d = sub(p, proj);
-        return dot(d, d);
-    }
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    let proj = add(a, add(scale(ab, v), scale(ac, w)));
-    let d = sub(p, proj);
-    dot(d, d)
-}
-
+#[inline]
 fn point_further_than_from_mesh(p: Vec3, m: &SolidMesh, thr: f64) -> bool {
-    let thr2 = thr * thr;
-    for tri in m.tri.chunks_exact(9) {
-        let a = [tri[0], tri[1], tri[2]];
-        let b = [tri[3], tri[4], tri[5]];
-        let c = [tri[6], tri[7], tri[8]];
-        if point_triangle_dist_sq(p, a, b, c) <= thr2 {
-            return false;
-        }
-    }
-    true
+    !m.bvh.within_distance(&m.tri, p, thr)
 }
 
 /// Test whether two closed solids `a` and `b` volumetrically penetrate one another.

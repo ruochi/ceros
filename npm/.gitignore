@@ -1,0 +1,3 @@
+wasm/*.wasm
+*.tgz
+node_modules/
