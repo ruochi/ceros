@@ -129,12 +129,79 @@ fn aabb_distance(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3) -> (f64, Ve
 }
 
 #[inline]
-fn aabbs_overlap(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3, pad: f64) -> bool {
-    (0..3).all(|k| min_a[k] <= max_b[k] + pad && min_b[k] <= max_a[k] + pad)
+fn aabbs_strictly_overlap(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3, min_depth: f64) -> bool {
+    (0..3).all(|k| max_a[k].min(max_b[k]) - min_a[k].max(min_b[k]) > min_depth)
+}
+
+/// Exact point-to-triangle Euclidean distance squared, immune to NURBS pole Jacobian singularities.
+fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    use ceros_core::vec::{add, dot};
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return dot(ap, ap);
+    }
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return dot(bp, bp);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        let proj = add(a, scale(ab, v));
+        let d = sub(p, proj);
+        return dot(d, d);
+    }
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return dot(cp, cp);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        let proj = add(a, scale(ac, w));
+        let d = sub(p, proj);
+        return dot(d, d);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let bc = sub(c, b);
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let proj = add(b, scale(bc, w));
+        let d = sub(p, proj);
+        return dot(d, d);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let proj = add(a, add(scale(ab, v), scale(ac, w)));
+    let d = sub(p, proj);
+    dot(d, d)
+}
+
+fn point_further_than_from_mesh(p: Vec3, m: &SolidMesh, thr: f64) -> bool {
+    let thr2 = thr * thr;
+    for tri in m.tri.chunks_exact(9) {
+        let a = [tri[0], tri[1], tri[2]];
+        let b = [tri[3], tri[4], tri[5]];
+        let c = [tri[6], tri[7], tri[8]];
+        if point_triangle_dist_sq(p, a, b, c) <= thr2 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Test whether two closed solids `a` and `b` volumetrically penetrate one another.
-/// Returns `Some((witness_a, witness_b, crossed_surfaces))` when interior volume overlap exists.
+/// Uses strictly interior points nudged inward along `-out_n` and verified against both boundary
+/// triangle meshes so flush coplanar/tangent contacts (`penetration == 0`) never false-trigger.
 fn detect_volumetric_penetration(
     a_faces: &[NurbsSurface],
     a_signs: &[f64],
@@ -147,54 +214,45 @@ fn detect_volumetric_penetration(
     tol: f64,
 ) -> Option<(Vec3, Vec3, bool)> {
     let strict_inside = tol * 5.0;
-    let inward_step = tol * 20.0;
+    let steps = [tol * 15.0, tol * 45.0];
 
-    // 1. Direct face samples of A strictly inside B, or inward-nudged interior points of A strictly inside both A and B.
+    let strictly_in_both = |q: Vec3| -> bool {
+        point_in_solid(q, a_mesh)
+            && point_in_solid(q, b_mesh)
+            && point_further_than_from_mesh(q, a_mesh, strict_inside)
+            && point_further_than_from_mesh(q, b_mesh, strict_inside)
+    };
+
+    // 1. Inward-nudged interior points from A's face samples strictly inside both A and B.
     for (fi, fa) in a_faces.iter().enumerate() {
         let sign = a_signs.get(fi).copied().unwrap_or(1.0);
         for (p, n) in face_samples(fa, 9) {
-            if point_in_solid(p, b_mesh) {
-                let hb = b_probe.closest(p);
-                if hb.d > strict_inside {
-                    return Some((p, hb.point, false));
-                }
-            }
             let out_n = scale(n, sign);
-            let p_in = sub(p, scale(out_n, inward_step));
-            if point_in_solid(p_in, a_mesh)
-                && point_in_solid(p_in, b_mesh)
-                && a_probe.closest(p_in).d > strict_inside
-                && b_probe.closest(p_in).d > strict_inside
-            {
-                return Some((p, b_probe.closest(p).point, false));
+            for &step in &steps {
+                let p_in = sub(p, scale(out_n, step));
+                if strictly_in_both(p_in) {
+                    return Some((p, b_probe.closest(p).point, false));
+                }
             }
         }
     }
 
-    // 2. Direct face samples of B strictly inside A, or inward-nudged interior points of B strictly inside both B and A.
+    // 2. Inward-nudged interior points from B's face samples strictly inside both B and A.
     for (fj, fb) in b_faces.iter().enumerate() {
         let sign = b_signs.get(fj).copied().unwrap_or(1.0);
         for (p, n) in face_samples(fb, 9) {
-            if point_in_solid(p, a_mesh) {
-                let ha = a_probe.closest(p);
-                if ha.d > strict_inside {
-                    return Some((ha.point, p, false));
-                }
-            }
             let out_n = scale(n, sign);
-            let p_in = sub(p, scale(out_n, inward_step));
-            if point_in_solid(p_in, b_mesh)
-                && point_in_solid(p_in, a_mesh)
-                && b_probe.closest(p_in).d > strict_inside
-                && a_probe.closest(p_in).d > strict_inside
-            {
-                return Some((a_probe.closest(p).point, p, false));
+            for &step in &steps {
+                let p_in = sub(p, scale(out_n, step));
+                if strictly_in_both(p_in) {
+                    return Some((a_probe.closest(p).point, p, false));
+                }
             }
         }
     }
 
-    // 3. SSI crossing check: split faces along intersection curves and test fragment interior samples
-    //    (catches crossing bars / through-penetrations whose unsplit face samples lie outside).
+    // 3. SSI crossing check: split faces along intersection curves and test inward-nudged interior points
+    //    of each fragment (catches crossing bars / narrow through-penetrations).
     if let Ok(fi) = face_intersections(a_faces, b_faces, tol) {
         if !fi.curves.is_empty() {
             let cross_pt = fi.curves[0][0];
@@ -205,16 +263,11 @@ fn detect_volumetric_penetration(
                 let sign = a_signs.get(i).copied().unwrap_or(1.0);
                 for frag in split_face(&a_faces[i], cuts, tol) {
                     for (p, n) in face_samples(&frag, 5) {
-                        if point_in_solid(p, b_mesh) && b_probe.closest(p).d > strict_inside {
-                            return Some((cross_pt, cross_pt, true));
-                        }
-                        let p_in = sub(p, scale(scale(n, sign), inward_step));
-                        if point_in_solid(p_in, a_mesh)
-                            && point_in_solid(p_in, b_mesh)
-                            && a_probe.closest(p_in).d > strict_inside
-                            && b_probe.closest(p_in).d > strict_inside
-                        {
-                            return Some((cross_pt, cross_pt, true));
+                        let out_n = scale(n, sign);
+                        for &step in &steps {
+                            if strictly_in_both(sub(p, scale(out_n, step))) {
+                                return Some((cross_pt, cross_pt, true));
+                            }
                         }
                     }
                 }
@@ -226,16 +279,11 @@ fn detect_volumetric_penetration(
                 let sign = b_signs.get(j).copied().unwrap_or(1.0);
                 for frag in split_face(&b_faces[j], cuts, tol) {
                     for (p, n) in face_samples(&frag, 5) {
-                        if point_in_solid(p, a_mesh) && a_probe.closest(p).d > strict_inside {
-                            return Some((cross_pt, cross_pt, true));
-                        }
-                        let p_in = sub(p, scale(scale(n, sign), inward_step));
-                        if point_in_solid(p_in, b_mesh)
-                            && point_in_solid(p_in, a_mesh)
-                            && b_probe.closest(p_in).d > strict_inside
-                            && a_probe.closest(p_in).d > strict_inside
-                        {
-                            return Some((cross_pt, cross_pt, true));
+                        let out_n = scale(n, sign);
+                        for &step in &steps {
+                            if strictly_in_both(sub(p, scale(out_n, step))) {
+                                return Some((cross_pt, cross_pt, true));
+                            }
                         }
                     }
                 }
@@ -409,7 +457,7 @@ pub fn lint_objects(objects: &[ModelObject], tol: f64) -> LintReport {
             b.ensure_probe(tol);
 
             let bboxes_overlap =
-                aabbs_overlap(a.bbox_min, a.bbox_max, b.bbox_min, b.bbox_max, tol * 10.0);
+                aabbs_strictly_overlap(a.bbox_min, a.bbox_max, b.bbox_min, b.bbox_max, tol * 2.0);
 
             if a.closed && b.closed && bboxes_overlap {
                 a.ensure_mesh();

@@ -572,3 +572,121 @@ fn test_example_mug_assembly_py_end_to_end_with_contact_and_mesh_exports() {
         serde_json::from_str(&serde_json::to_string(&s.doc).unwrap()).unwrap();
     assert_eq!(doc_roundtrip.all_objects().len(), 2);
 }
+
+#[test]
+fn test_crease_splitting_extruded_polylines_with_vertical_and_concave_fillets() {
+    let mut s = Session::new();
+
+    // 1. Extruded AddRectangle splits into 4 planar walls -> CapPlanarHoles -> 12 edges -> FilletEdges("vertical")
+    let res1 = s.run_script(
+        r#"
+import rhinoscriptsyntax as rs
+rect = rs.AddRectangle([0, 0, 0], 30, 20)
+box_srf = rs.ExtrudeCurveStraight(rect, [0, 0, 0], [0, 0, 15])
+rs.DeleteObject(rect)
+rs.CapPlanarHoles(box_srf)
+rs.FilletEdges(box_srf, "vertical", 3.0)
+return rs.SurfaceVolume(box_srf)[0]
+"#,
+        true,
+    );
+    assert!(res1.ok, "extruded rectangle fillet failed: {:?}", res1.error);
+    let vol1 = res1.value.unwrap().as_f64().unwrap();
+    let expected1 = 30.0 * 20.0 * 15.0 - 4.0 * (1.0 - std::f64::consts::PI / 4.0) * 9.0 * 15.0;
+    assert!(
+        (vol1 - expected1).abs() < 1.0,
+        "expected {expected1}, got {vol1}"
+    );
+
+    // 2. Extruded L-bracket polyline -> CapPlanarHoles -> FilletEdges("concave", 4.0) -> BooleanDifference hole
+    let res2 = s.run_script(
+        r#"
+import rhinoscriptsyntax as rs
+pts = [[0,0,0], [45,0,0], [45,0,8], [8,0,8], [8,0,40], [0,0,40], [0,0,0]]
+prof = rs.AddPolyline(pts)
+body = rs.ExtrudeCurveStraight(prof, [0,0,0], [0,30,0])
+rs.DeleteObject(prof)
+rs.CapPlanarHoles(body)
+rs.FilletEdges(body, "concave", 4.0)
+h1 = rs.AddCylinder([30, 15, -2], 14, 4.5)
+body = rs.BooleanDifference(body, h1)[0]
+return {"closed": rs.IsPolysurfaceClosed(body), "vol": rs.SurfaceVolume(body)[0]}
+"#,
+        true,
+    );
+    assert!(res2.ok, "L-bracket concave fillet failed: {:?}", res2.error);
+    let v2 = res2.value.unwrap();
+    assert_eq!(v2["closed"], true);
+    assert!(v2["vol"].as_f64().unwrap() > 17500.0);
+}
+
+#[test]
+fn test_coplanar_cylinder_on_box_contact_lint_and_extended_rhino_helpers() {
+    let mut s = Session::new();
+
+    // 1. Exact analytical z = 10.0 flush cylinder-on-box contact must classify as Contact, NOT Intersecting
+    let res_lint = s.run_script(
+        r#"
+import rhinoscriptsyntax as rs
+base = rs.AddBox([0, 0, 0], 40, 40, 10)
+pin = rs.AddCylinder([20, 20, 10], 25, 5)
+clash = rs.AddBox([2, 2, 7], 8, 8, 12)
+floating = rs.AddCylinder([32, 32, 10.4], 3, 4)
+"#,
+        true,
+    );
+    assert!(res_lint.ok);
+    let lint = s.doc.lint();
+    let rel = |a: &str, b: &str| {
+        lint.relations
+            .iter()
+            .find(|r| r.a == a && r.b == b)
+            .unwrap()
+            .relation
+    };
+    assert_eq!(rel("obj-1", "obj-2"), RelationKind::Contact);
+    assert_eq!(rel("obj-1", "obj-3"), RelationKind::Intersecting);
+    assert_eq!(rel("obj-1", "obj-4"), RelationKind::NearGap);
+
+    // 2. Zero-shot Rhino curve/point/plane helpers
+    let res_helpers = s.run_script(
+        r#"
+import rhinoscriptsyntax as rs
+p0 = rs.AddPoint(0, 0, 0)
+p1 = rs.AddPoint([20, 0, 0])
+p2 = rs.Coerce3dPoint([20, 15, 0])
+p3 = [0, 15, 0]
+l1 = rs.AddLine(p0, p1)
+l2 = rs.AddLine(p1, p2)
+l3 = rs.AddLine(p2, p3)
+joined = rs.JoinCurves([l1, l2, l3], delete_input=True)[0]
+closed = rs.CloseCurve(joined)
+planar = rs.IsCurvePlanar(closed)
+segs = rs.ExplodeCurves(closed, delete_input=False)
+srf = rs.AddPlanarSrf(closed)[0]
+borders = rs.DuplicateSurfaceBorder(srf)
+
+pl = rs.RotatePlane(rs.WorldXYPlane(), 45, [1, 0, 0])
+pl = rs.MovePlane(pl, [5, 10, 15])
+tilted_circle = rs.AddCircle(pl, 8)
+return {
+    "planar": planar,
+    "segs": len(segs),
+    "borders": len(borders),
+    "circle_len": rs.CurveLength(tilted_circle),
+    "pt_coords": rs.PointCoordinates(p1),
+}
+"#,
+        true,
+    );
+    assert!(
+        res_helpers.ok,
+        "extended Rhino helpers failed: {:?}",
+        res_helpers.error
+    );
+    let val = res_helpers.value.unwrap();
+    assert_eq!(val["planar"], true);
+    assert_eq!(val["segs"], 4);
+    assert_eq!(val["borders"], 1);
+    assert!((val["circle_len"].as_f64().unwrap() - 16.0 * std::f64::consts::PI).abs() < 1e-3);
+}

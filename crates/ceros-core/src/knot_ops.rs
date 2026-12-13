@@ -528,3 +528,119 @@ pub fn transform_surface(s: &SurfaceData, m: &Xform) -> SurfaceData {
             .collect(),
     }
 }
+
+/// Split a curve at interior geometric `C0` kinks (`multiplicity >= degree` where left/right
+/// unit tangents differ by more than ~1.8°), preserving smooth `G1` double knots such as rational arcs.
+pub fn split_curve_at_creases(c: &CurveData) -> Vec<CurveData> {
+    use crate::curve::{curve_derivs, curve_domain};
+    use crate::knots::distinct_knots;
+    use crate::vec::{dot, length, normalize};
+
+    let cl = clamp_curve(c);
+    let [d0, d1] = curve_domain(&cl);
+    let ks: Vec<f64> = distinct_knots(&cl.knots)
+        .into_iter()
+        .filter(|&k| k >= d0 && k <= d1)
+        .collect();
+    if ks.len() <= 2 {
+        return vec![cl];
+    }
+
+    let mut cuts = Vec::new();
+    for idx in 1..(ks.len() - 1) {
+        let k = ks[idx];
+        if multiplicity(&cl.knots, k) < cl.degree {
+            continue;
+        }
+        let eps_l = (k - ks[idx - 1]) * 1e-5;
+        let eps_r = (ks[idx + 1] - k) * 1e-5;
+        let dl = curve_derivs(&cl, k - eps_l, 1)[1];
+        let dr = curve_derivs(&cl, k + eps_r, 1)[1];
+        if length(dl) > 1e-12 && length(dr) > 1e-12 {
+            let tl = normalize(dl);
+            let tr = normalize(dr);
+            if dot(tl, tr) < 0.9995 {
+                cuts.push(k);
+            }
+        }
+    }
+
+    if cuts.is_empty() {
+        return vec![cl];
+    }
+    split_curve_many(&cl, &cuts)
+}
+
+/// Split a surface along interior geometric `C0` crease iso-lines (`multiplicity >= degree` where
+/// left/right surface normals differ by more than ~1.8°), matching Rhino's `CreaseSplitting` while
+/// keeping smooth `G1` rational circles/cylinders/spheres intact as single surfaces.
+pub fn split_surface_at_creases(s: &SurfaceData) -> Vec<SurfaceData> {
+    use crate::knots::distinct_knots;
+    use crate::surface::{surface_domain_u, surface_domain_v, surface_normal_raw};
+    use crate::vec::{dot, length};
+
+    let cl = clamp_surface(s);
+    let [u0, u1] = surface_domain_u(&cl);
+    let [v0, v1] = surface_domain_v(&cl);
+
+    let ks_u: Vec<f64> = distinct_knots(&cl.knots_u)
+        .into_iter()
+        .filter(|&k| k >= u0 && k <= u1)
+        .collect();
+    let ks_v: Vec<f64> = distinct_knots(&cl.knots_v)
+        .into_iter()
+        .filter(|&k| k >= v0 && k <= v1)
+        .collect();
+
+    let mut u_breaks = vec![u0];
+    for idx in 1..ks_u.len().saturating_sub(1) {
+        let k = ks_u[idx];
+        if multiplicity(&cl.knots_u, k) < cl.degree_u {
+            continue;
+        }
+        let eps_l = (k - ks_u[idx - 1]) * 1e-5;
+        let eps_r = (ks_u[idx + 1] - k) * 1e-5;
+        let creased = [0.2, 0.5, 0.8].into_iter().any(|f| {
+            let v = v0 + (v1 - v0) * f;
+            let nl = surface_normal_raw(&cl, k - eps_l, v);
+            let nr = surface_normal_raw(&cl, k + eps_r, v);
+            length(nl) > 0.5 && length(nr) > 0.5 && dot(nl, nr) < 0.9995
+        });
+        if creased {
+            u_breaks.push(k);
+        }
+    }
+    u_breaks.push(u1);
+
+    let mut v_breaks = vec![v0];
+    for idx in 1..ks_v.len().saturating_sub(1) {
+        let k = ks_v[idx];
+        if multiplicity(&cl.knots_v, k) < cl.degree_v {
+            continue;
+        }
+        let eps_l = (k - ks_v[idx - 1]) * 1e-5;
+        let eps_r = (ks_v[idx + 1] - k) * 1e-5;
+        let creased = [0.2, 0.5, 0.8].into_iter().any(|f| {
+            let u = u0 + (u1 - u0) * f;
+            let nl = surface_normal_raw(&cl, u, k - eps_l);
+            let nr = surface_normal_raw(&cl, u, k + eps_r);
+            length(nl) > 0.5 && length(nr) > 0.5 && dot(nl, nr) < 0.9995
+        });
+        if creased {
+            v_breaks.push(k);
+        }
+    }
+    v_breaks.push(v1);
+
+    if u_breaks.len() == 2 && v_breaks.len() == 2 {
+        return vec![cl];
+    }
+
+    let mut pieces = Vec::with_capacity((u_breaks.len() - 1) * (v_breaks.len() - 1));
+    for uw in u_breaks.windows(2) {
+        for vw in v_breaks.windows(2) {
+            pieces.push(sub_surface(&cl, uw[0], uw[1], vw[0], vw[1]));
+        }
+    }
+    pieces
+}

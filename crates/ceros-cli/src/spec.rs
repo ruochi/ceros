@@ -10,6 +10,7 @@ Case: `rs.AddLoftSrf` == `rs.addLoftSrf` == `rs.add_loft_srf`. Single-item retur
 - `rs.AddCircle(plane_or_pt, r)` | `rs.AddCircle3Pt(a, b, c)` | `rs.AddArc(plane, r, deg)` | `rs.AddArc3Pt(start, end, mid)`
 - `rs.AddEllipse(plane, rx, ry)` | `rs.AddRectangle(plane, w, h)` | `rs.AddNurbsCurve(pts, knots, deg, weights?)`
 - `rs.TrimCurve(crv, [t0, t1], delete_input=True)` | `rs.ReverseCurve(crv)` | `rs.OffsetCurve(crv, dir_pt, dist, normal?, style=1)`
+- `rs.JoinCurves(crvs, delete_input=False)` | `rs.ExplodeCurves(crvs)` | `rs.CloseCurve(crv)` | `rs.IsCurvePlanar(crv)`
 - `rs.AddFilletCurve(c0, c1, r, base0?, base1?)` | `rs.DivideCurve(crv, n)` | `rs.CurveLength(crv)` | `rs.CurveArea(crv)`
 
 ## Freeform Surfaces & Solid Primitives

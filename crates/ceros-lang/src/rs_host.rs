@@ -9,10 +9,10 @@ use ceros_brep::{
     boolean_faces, brep_closest_point, cap_planar_holes_faces, connected_components,
     curve_probe, curve_through, duplicate_edge_curves, face_intersections, face_region,
     face_sample, fillet_solid_edges, group_shells, is_closed_solid, join_polylines,
-    minimum_distance, object_distance, object_probe, offset_surface_solid, outward_signs,
-    parse_color_str, planar_faces, require_closed, split_brep_faces, trim_brep_faces,
-    trim_brep_with_plane, BooleanOp, EdgeSelector, ModelObject, NurbsCurve, NurbsSurface,
-    ObjectAttributes, ObjectProbe, PolySurface,
+    minimum_distance, naked_edges, object_distance, object_probe, offset_surface_solid,
+    outward_signs, parse_color_str, planar_faces, require_closed, split_brep_faces,
+    trim_brep_faces, trim_brep_with_plane, BooleanOp, EdgeSelector, ModelObject, NurbsCurve,
+    NurbsSurface, ObjectAttributes, ObjectProbe, PolySurface,
 };
 use ceros_core::arc::{arc_3pt, circle_3pt, make_arc};
 use ceros_core::construct::{
@@ -23,12 +23,14 @@ use ceros_core::construct::{
     LoftStyle, Plane,
 };
 use ceros_core::errors::{fail, fail_hint, NurbsError, NurbsResult};
-use ceros_core::fillet::{curve_fillet_points, fillet_curves, fillet_surfaces};
+use ceros_core::fillet::{common_plane, curve_fillet_points, fillet_curves, fillet_surfaces};
 use ceros_core::interp::interp_curve;
 use ceros_core::intersect::{
     curve_curve_intersection, curve_plane_intersection, curve_surface_intersection,
 };
-use ceros_core::knot_ops::sub_curve;
+use ceros_core::knot_ops::{
+    reverse_curve, split_curve_at_creases, split_surface_at_creases, sub_curve,
+};
 use ceros_core::knots::rhino_knots;
 use ceros_core::massprops::{
     centroid_ratio, face_integrals, planar_curve_area, sum_integrals, FaceIntegrals,
@@ -38,8 +40,8 @@ use ceros_core::measure::{
     surface_closest_param, surface_curvature_with_normal,
 };
 use ceros_core::mesh_types::TessellateOptions;
-use ceros_core::offset::offset_curve;
-use ceros_core::tessellate::curve_params;
+use ceros_core::offset::{join_curves, offset_curve};
+use ceros_core::tessellate::{curve_params, iso_curve_u, iso_curve_v};
 use ceros_core::vec::{
     add, cross, distance, dot, length, lerp, normalize, rotate_around, scale, sub, Vec2, Vec3,
 };
@@ -412,8 +414,8 @@ fn register_surface_data(
     doc: &mut Document,
     data: ceros_core::SurfaceData,
 ) -> NurbsResult<String> {
-    let srf = NurbsSurface::new(String::new(), data)?;
-    Ok(doc.register(ModelObject::Surface(srf)))
+    let pieces = split_surface_at_creases(&data);
+    register_surfaces_as_obj(doc, pieces)
 }
 
 fn register_surfaces_as_obj(
@@ -2915,6 +2917,305 @@ impl RsHost for Document {
                 )?;
                 let code = self.lookup(&id).unwrap().rhino_type_code();
                 Ok(Value::Number(code as f64))
+            }
+
+            // ================================================================ 11. Extended Rhino Curve, Point & Plane Helpers
+            "addpoint" | "coerce3dpoint" | "pointcoordinates" => {
+                let first = ca.req(0, &["point", "x"], name, "point")?;
+                let pt = if first.as_f64().is_some() && ca.opt(1, &["y"]).is_some() {
+                    let x = to_number(first, "x")?;
+                    let y = to_number(ca.req(1, &["y"], name, "y")?, "y")?;
+                    let z = ca
+                        .opt(2, &["z"])
+                        .map(|v| to_number(v, "z"))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    [x, y, z]
+                } else {
+                    to_point(first, name)?
+                };
+                Ok(vec3_val(pt))
+            }
+            "ispoint" => {
+                let v = ca.req(0, &["point", "ref"], name, "point")?;
+                Ok(Value::Bool(v.as_vec3().is_some()))
+            }
+            "joincurves" => {
+                let ids = resolve_object_id_list(
+                    self,
+                    ca.req(0, &["objectids", "curves"], name, "objectIds")?,
+                    "joinCurves objectIds",
+                )?;
+                let delete_input = ca
+                    .opt(1, &["deleteinput"])
+                    .map(|v| to_bool(v, "deleteInput"))
+                    .transpose()?
+                    .unwrap_or(false);
+                if ids.is_empty() {
+                    return Ok(Value::List(Vec::new()));
+                }
+                let snap = self.tolerance() * 10.0;
+                let mut pool: Vec<(String, NurbsCurve)> = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    match self.lookup(id).unwrap() {
+                        ModelObject::Curve(c) => pool.push((id.clone(), c.clone())),
+                        other => {
+                            return fail(
+                                "NOT_A_CURVE",
+                                format!("joinCurves: expected curve, got {}.", other.kind()),
+                            );
+                        }
+                    }
+                }
+
+                let mut chains: Vec<(Vec<ceros_core::CurveData>, ObjectAttributes)> = Vec::new();
+                let mut used = vec![false; pool.len()];
+                for start_idx in 0..pool.len() {
+                    if used[start_idx] {
+                        continue;
+                    }
+                    used[start_idx] = true;
+                    let attrs = pool[start_idx].1.attributes.clone();
+                    let mut chain = vec![pool[start_idx].1.data.clone()];
+                    let mut grew = true;
+                    while grew {
+                        grew = false;
+                        let c_first = &chain[0];
+                        let c_last = chain.last().unwrap();
+                        let s_pt = ceros_core::curve_point(c_first, ceros_core::curve_domain(c_first)[0]);
+                        let e_pt = ceros_core::curve_point(c_last, ceros_core::curve_domain(c_last)[1]);
+                        if chain.len() > 1 && distance(s_pt, e_pt) <= snap {
+                            break;
+                        }
+                        for j in 0..pool.len() {
+                            if used[j] {
+                                continue;
+                            }
+                            let cand = &pool[j].1.data;
+                            let [d0, d1] = ceros_core::curve_domain(cand);
+                            let cs = ceros_core::curve_point(cand, d0);
+                            let ce = ceros_core::curve_point(cand, d1);
+                            if distance(e_pt, cs) <= snap {
+                                chain.push(cand.clone());
+                            } else if distance(e_pt, ce) <= snap {
+                                chain.push(reverse_curve(cand));
+                            } else if distance(ce, s_pt) <= snap {
+                                chain.insert(0, cand.clone());
+                            } else if distance(cs, s_pt) <= snap {
+                                chain.insert(0, reverse_curve(cand));
+                            } else {
+                                continue;
+                            }
+                            used[j] = true;
+                            grew = true;
+                            break;
+                        }
+                    }
+                    chains.push((chain, attrs));
+                }
+
+                let mut out_ids = Vec::with_capacity(chains.len());
+                for (pieces, attrs) in chains {
+                    let joined_data = if pieces.len() == 1 {
+                        pieces.into_iter().next().unwrap()
+                    } else {
+                        join_curves(&pieces)?
+                    };
+                    let mut crv = NurbsCurve::new(String::new(), joined_data)?;
+                    crv.attributes = attrs;
+                    out_ids.push(Value::ObjectRef(self.register(ModelObject::Curve(crv))));
+                }
+                if delete_input {
+                    for id in &ids {
+                        self.unregister(id);
+                    }
+                }
+                Ok(Value::List(out_ids))
+            }
+            "explodecurves" => {
+                let ids = resolve_object_id_list(
+                    self,
+                    ca.req(0, &["objectids", "curves"], name, "objectIds")?,
+                    "explodeCurves objectIds",
+                )?;
+                let delete_input = ca
+                    .opt(1, &["deleteinput"])
+                    .map(|v| to_bool(v, "deleteInput"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let mut out_ids = Vec::new();
+                for id in &ids {
+                    let c = match self.lookup(id).unwrap() {
+                        ModelObject::Curve(c) => c.clone(),
+                        other => {
+                            return fail(
+                                "NOT_A_CURVE",
+                                format!("explodeCurves: expected curve, got {}.", other.kind()),
+                            );
+                        }
+                    };
+                    for seg in split_curve_at_creases(&c.data) {
+                        let mut sc = NurbsCurve::new(String::new(), seg)?;
+                        sc.attributes = c.attributes.clone();
+                        out_ids.push(Value::ObjectRef(self.register(ModelObject::Curve(sc))));
+                    }
+                }
+                if delete_input {
+                    for id in &ids {
+                        self.unregister(id);
+                    }
+                }
+                Ok(Value::List(out_ids))
+            }
+            "closecurve" => {
+                let cid = resolve_object_id(
+                    self,
+                    ca.req(0, &["curve", "curveid"], name, "curve")?,
+                    "closeCurve",
+                )?;
+                let tol = tol_or_doc(self, ca.opt(1, &["tolerance"]))?;
+                let c = match self.lookup(&cid).unwrap() {
+                    ModelObject::Curve(c) => c.clone(),
+                    other => {
+                        return fail(
+                            "NOT_A_CURVE",
+                            format!("closeCurve: expected curve, got {}.", other.kind()),
+                        );
+                    }
+                };
+                if c.is_closed() {
+                    return Ok(Value::ObjectRef(cid));
+                }
+                let [d0, d1] = c.domain();
+                let start = c.point_at(d0);
+                let end = c.point_at(d1);
+                if distance(start, end) <= tol {
+                    return Ok(Value::ObjectRef(cid));
+                }
+                let closing = line_curve(end, start)?;
+                let closed_data = join_curves(&[c.data, closing])?;
+                let mut out = NurbsCurve::new(cid.clone(), closed_data)?;
+                out.attributes = c.attributes;
+                self.replace(&cid, ModelObject::Curve(out))?;
+                Ok(Value::ObjectRef(cid))
+            }
+            "iscurveplanar" => {
+                let c = get_curve(
+                    self,
+                    ca.req(0, &["curve", "curveid"], name, "curve")?,
+                    "isCurvePlanar",
+                )?;
+                let tol = tol_or_doc(self, ca.opt(1, &["tolerance"]))?;
+                if common_plane(&[&c.data], tol).is_some() {
+                    return Ok(Value::Bool(true));
+                }
+                // Collinear/straight curves also lie in a plane!
+                let [d0, d1] = c.domain();
+                let a = c.point_at(d0);
+                let axis = normalize(sub(c.point_at(d1), a));
+                let straight = length(axis) > 0.5
+                    && [0.25, 0.5, 0.75].into_iter().all(|f| {
+                        let q = sub(c.point_at(d0 + (d1 - d0) * f), a);
+                        length(sub(q, scale(axis, dot(q, axis)))) <= tol
+                    });
+                Ok(Value::Bool(straight))
+            }
+            "iscurvelinear" => {
+                let c = get_curve(
+                    self,
+                    ca.req(0, &["curve", "curveid"], name, "curve")?,
+                    "isCurveLinear",
+                )?;
+                let tol = tol_or_doc(self, ca.opt(1, &["tolerance"]))?;
+                let [d0, d1] = c.domain();
+                let a = c.point_at(d0);
+                let axis = normalize(sub(c.point_at(d1), a));
+                let linear = length(axis) > 0.5
+                    && [0.2, 0.4, 0.6, 0.8].into_iter().all(|f| {
+                        let q = sub(c.point_at(d0 + (d1 - d0) * f), a);
+                        length(sub(q, scale(axis, dot(q, axis)))) <= tol
+                    });
+                Ok(Value::Bool(linear))
+            }
+            "moveplane" => {
+                let pl = to_plane(
+                    Some(ca.req(0, &["plane"], name, "plane")?),
+                    "movePlane plane",
+                )?;
+                let origin = to_point(ca.req(1, &["origin"], name, "origin")?, "movePlane origin")?;
+                Ok(plane_to_val(&pl.with_origin(origin)))
+            }
+            "rotateplane" => {
+                let pl = to_plane(
+                    Some(ca.req(0, &["plane"], name, "plane")?),
+                    "rotatePlane plane",
+                )?;
+                let deg = to_number(
+                    ca.req(1, &["angledegrees", "angle"], name, "angleDegrees")?,
+                    "rotatePlane angleDegrees",
+                )?;
+                let axis = to_point(
+                    ca.req(2, &["axis"], name, "axis")?,
+                    "rotatePlane axis",
+                )?;
+                let rad = deg.to_radians();
+                let nx = rotate_around(pl.x_axis, [0.0; 3], axis, rad);
+                let ny = rotate_around(pl.y_axis, [0.0; 3], axis, rad);
+                Ok(plane_to_val(&Plane::new(pl.origin, nx, ny)?))
+            }
+            "planetransform" => {
+                let pl = to_plane(
+                    Some(ca.req(0, &["plane"], name, "plane")?),
+                    "planeTransform plane",
+                )?;
+                let m = parse_xform_matrix(ca.req(1, &["xform", "matrix"], name, "xform")?)?;
+                let o2 = xform::apply_to_point(&m, pl.origin);
+                let x2 = sub(xform::apply_to_point(&m, add(pl.origin, pl.x_axis)), o2);
+                let y2 = sub(xform::apply_to_point(&m, add(pl.origin, pl.y_axis)), o2);
+                Ok(plane_to_val(&Plane::new(o2, x2, y2)?))
+            }
+            "duplicatesurfaceborder" => {
+                let (_, faces, _) = get_faces(
+                    self,
+                    ca.req(0, &["surface", "surfaceid"], name, "surface")?,
+                    "duplicateSurfaceBorder",
+                )?;
+                let tol = self.tolerance();
+                let mut out_ids = Vec::new();
+                for chain in naked_edges(&faces, tol) {
+                    if chain.len() >= 2 {
+                        let crv = curve_through(String::new(), &chain)?;
+                        out_ids.push(Value::ObjectRef(self.register(ModelObject::Curve(crv))));
+                    }
+                }
+                Ok(Value::List(out_ids))
+            }
+            "extractisocurve" => {
+                let (_, s) = get_single_surface(
+                    self,
+                    ca.req(0, &["surface", "surfaceid"], name, "surface")?,
+                    "extractIsoCurve surface",
+                )?;
+                let uv = to_uv(
+                    ca.req(1, &["parameter", "uv"], name, "parameter")?,
+                    "extractIsoCurve parameter",
+                )?;
+                let dir = ca
+                    .opt(2, &["direction", "dir"])
+                    .map(|v| to_number(v, "direction"))
+                    .transpose()?
+                    .unwrap_or(2.0)
+                    .round() as i64;
+                let mut out_ids = Vec::new();
+                if dir == 0 || dir == 2 {
+                    let cu = NurbsCurve::new(String::new(), iso_curve_u(&s.data, uv[1]))?;
+                    out_ids.push(Value::ObjectRef(self.register(ModelObject::Curve(cu))));
+                }
+                if dir == 1 || dir == 2 {
+                    let cv = NurbsCurve::new(String::new(), iso_curve_v(&s.data, uv[0]))?;
+                    out_ids.push(Value::ObjectRef(self.register(ModelObject::Curve(cv))));
+                }
+                Ok(Value::List(out_ids))
             }
 
             _ => fail_hint(

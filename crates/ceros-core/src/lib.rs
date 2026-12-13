@@ -64,9 +64,9 @@ pub use knot_ops::{
     clamp_curve, clamp_surface, elevate_curve_degree, elevate_surface_degree_u,
     elevate_surface_degree_v, flip_region_v, flip_surface, insert_curve_knot,
     insert_surface_knot_u, insert_surface_knot_v, make_curves_compatible, refine_curve_knots,
-    refine_surface_knots_u, refine_surface_knots_v, reverse_curve, split_curve, split_curve_many,
-    sub_curve, sub_surface, surface_op_u, surface_op_v, transform_curve, transform_surface,
-    trim_curve,
+    refine_surface_knots_u, refine_surface_knots_v, reverse_curve, split_curve,
+    split_curve_at_creases, split_curve_many, split_surface_at_creases, sub_curve, sub_surface,
+    surface_op_u, surface_op_v, transform_curve, transform_surface, trim_curve,
 };
 pub use massprops::{
     centroid_ratio, closed_volume, closed_volume_outward, default_surface_region, face_integrals,
