@@ -6,6 +6,13 @@ Ceros brings true rational **NURBS curves, freeform surfaces, trimmed B-Rep bool
 
 Unlike polyhedral mesh modelers that approximate curved industrial designs with faceted polygons, Ceros preserves **exact rational B-splines** (`G2` freeform lofts, revolves, sweeps, pipes, and trimmed B-Reps) while letting LLMs write the **`rhinoscriptsyntax` (`rs.*`)** scripts they already know from pretraining—in either **Python** or **JavaScript** syntax.
 
+## Zero-GPU Studio Showcase
+
+| Machined Steel Flange ([`examples/flange.js`](examples/flange.js)) | Ceramic Mug & Copper Coaster ([`examples/mug_assembly.py`](examples/mug_assembly.py)) | Thickened NURBS Vase ([`examples/vase.py`](examples/vase.py)) |
+| :---: | :---: | :---: |
+| ![Machined Flange](docs/assets/flange_quad.png) | ![Mug Assembly](docs/assets/mug_quad.png) | ![Ceramic Vase](docs/assets/vase_quad.png) |
+| B-Rep booleans + semantic `rs.filletEdges(body, "top_rim", 1.8)` | Pipe handle union + `rs.PlaceOn` + `CONTACT` lint | Cubic NURBS revolve + `rs.OffsetSurface(..., create_solid=True)` |
+
 ---
 
 ## Highlights
@@ -30,14 +37,28 @@ Unlike polyhedral mesh modelers that approximate curved industrial designs with 
 
 ```bash
 cargo build --release
-./target/release/ceros eval --out vase.step --glb vase.glb --render vase.png --draw vase.svg <<'EOF'
-profile = rs.AddInterpCurve([[1.8, 0, 0], [2.9, 0, 1.5], [1.7, 0, 4.0], [2.1, 0, 6.5]])
+./target/release/ceros eval --step vase.step --glb vase.glb --render vase.png --draw vase.svg --lint <<'EOF'
+import rhinoscriptsyntax as rs
+
+profile = rs.AddInterpCurve([[16.0, 0, 0], [26.0, 0, 18.0], [15.0, 0, 46.0], [20.0, 0, 68.0]])
 body = rs.AddRevSrf(profile, [[0, 0, 0], [0, 0, 1]])
-solid = rs.OffsetSurface(body, -0.18, True)
+solid = rs.OffsetSurface(body, -2.2, create_solid=True)
 rs.DeleteObject(profile)
 rs.DeleteObject(body)
-rs.ObjectColor(solid, [72, 126, 176])
+rs.ObjectColor(solid, "#4E7FA8")
 EOF
+```
+
+### CLI Subcommands
+
+```bash
+ceros eval part.py --step part.step --glb part.glb --render preview.png --draw blueprint.svg --lint
+ceros render examples/flange.js --out flange.png --view quad
+ceros draw examples/flange.js --out flange.svg
+ceros lint examples/mug_assembly.py --json
+ceros inspect examples/flange.js
+ceros spec   # Compact ~450-token API cheat sheet for LLM context injection
+ceros mcp    # Start JSON-RPC 2.0 stdio MCP server
 ```
 
 ### MCP Server (`ceros mcp`)

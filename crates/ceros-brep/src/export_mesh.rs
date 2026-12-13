@@ -1,0 +1,734 @@
+//! Pure-Rust binary glTF 2.0 (`.glb`), binary `.stl`, and Wavefront `.obj` mesh/curve exporters.
+
+use crate::render::{
+    compute_or_validate_normals, srgb_u8_to_linear, v3_cross, v3_normalize, v3_sub, RenderItem,
+};
+use serde_json::{json, Value};
+use std::fmt::Write as _;
+
+const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
+const GLB_VERSION: u32 = 2;
+const GLB_CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
+const GLB_CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
+
+const GLTF_ARRAY_BUFFER: u32 = 34962;
+const GLTF_ELEMENT_ARRAY_BUFFER: u32 = 34963;
+const GLTF_FLOAT: u32 = 5126;
+const GLTF_UNSIGNED_INT: u32 = 5125;
+
+/// Export `items` into a valid binary glTF 2.0 (`.glb`) buffer.
+///
+/// Converts Rhino Z-up coordinates `(x, y, z)` into glTF right-handed Y-up `(x, z, -y)`
+/// scaled by `unit_to_meters`, preserving named nodes/meshes, `pbrMetallicRoughness`
+/// materials (linear sRGB `baseColorFactor`, `metallicFactor`, `roughnessFactor`),
+/// and `POSITION`, `NORMAL`, (optional `TEXCOORD_0`), and `INDICES` accessors with exact `min`/`max`.
+pub fn export_glb(items: &[RenderItem], unit_to_meters: f64) -> Vec<u8> {
+    let scale = if unit_to_meters.is_finite() && unit_to_meters > 0.0 {
+        unit_to_meters
+    } else {
+        1.0
+    };
+
+    let mut bin: Vec<u8> = Vec::new();
+    let mut buffer_views: Vec<Value> = Vec::new();
+    let mut accessors: Vec<Value> = Vec::new();
+    let mut materials: Vec<Value> = Vec::new();
+    let mut meshes: Vec<Value> = Vec::new();
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut scene_node_indices: Vec<usize> = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let Some(mesh) = &item.mesh else {
+            continue;
+        };
+        let nv = mesh.vertex_count();
+        if nv == 0 || mesh.indices.len() < 3 {
+            continue;
+        }
+
+        // Collect valid triangles so INDICES never exceed vertex bounds.
+        let mut valid_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
+        let mut min_idx = u32::MAX;
+        let mut max_idx = 0u32;
+        for tri in mesh.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+            if (i0 as usize) < nv && (i1 as usize) < nv && (i2 as usize) < nv {
+                for &v_i in &[i0, i1, i2] {
+                    min_idx = min_idx.min(v_i);
+                    max_idx = max_idx.max(v_i);
+                    valid_indices.push(v_i);
+                }
+            }
+        }
+        if valid_indices.is_empty() {
+            continue;
+        }
+
+        let name = if item.name.trim().is_empty() {
+            format!("part_{idx}")
+        } else {
+            item.name.trim().to_string()
+        };
+
+        // 1. POSITION bufferView + accessor (Z-up `(x, y, z)` -> glTF Y-up `(x, z, -y)` * scale)
+        align4(&mut bin, 0x00);
+        let pos_offset = bin.len();
+        let mut pos_min = [f32::INFINITY; 3];
+        let mut pos_max = [f32::NEG_INFINITY; 3];
+
+        for c in mesh.positions.chunks_exact(3) {
+            let gx = ((c[0] as f64) * scale) as f32;
+            let gy = ((c[2] as f64) * scale) as f32;
+            let gz = (-(c[1] as f64) * scale) as f32;
+            let p = [
+                if gx.is_finite() { gx } else { 0.0 },
+                if gy.is_finite() { gy } else { 0.0 },
+                if gz.is_finite() { gz } else { 0.0 },
+            ];
+            for k in 0..3 {
+                pos_min[k] = pos_min[k].min(p[k]);
+                pos_max[k] = pos_max[k].max(p[k]);
+                bin.extend_from_slice(&p[k].to_le_bytes());
+            }
+        }
+        let pos_len = bin.len() - pos_offset;
+        let pos_bv = buffer_views.len();
+        buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": pos_offset,
+            "byteLength": pos_len,
+            "target": GLTF_ARRAY_BUFFER
+        }));
+        let pos_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": pos_bv,
+            "byteOffset": 0,
+            "componentType": GLTF_FLOAT,
+            "count": nv,
+            "type": "VEC3",
+            "min": [pos_min[0], pos_min[1], pos_min[2]],
+            "max": [pos_max[0], pos_max[1], pos_max[2]]
+        }));
+
+        // 2. NORMAL bufferView + accessor (`(nx, ny, nz)` -> `normalize(nx, nz, -ny)`)
+        let src_normals = compute_or_validate_normals(mesh);
+        align4(&mut bin, 0x00);
+        let norm_offset = bin.len();
+        let mut norm_min = [f32::INFINITY; 3];
+        let mut norm_max = [f32::NEG_INFINITY; 3];
+
+        for n in &src_normals {
+            let gx = n[0];
+            let gy = n[2];
+            let gz = -n[1];
+            let len = (gx * gx + gy * gy + gz * gz).sqrt();
+            let gn = if len > 1e-6 && len.is_finite() {
+                [gx / len, gy / len, gz / len]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            for k in 0..3 {
+                norm_min[k] = norm_min[k].min(gn[k]);
+                norm_max[k] = norm_max[k].max(gn[k]);
+                bin.extend_from_slice(&gn[k].to_le_bytes());
+            }
+        }
+        let norm_len = bin.len() - norm_offset;
+        let norm_bv = buffer_views.len();
+        buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": norm_offset,
+            "byteLength": norm_len,
+            "target": GLTF_ARRAY_BUFFER
+        }));
+        let norm_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": norm_bv,
+            "byteOffset": 0,
+            "componentType": GLTF_FLOAT,
+            "count": nv,
+            "type": "VEC3",
+            "min": [norm_min[0], norm_min[1], norm_min[2]],
+            "max": [norm_max[0], norm_max[1], norm_max[2]]
+        }));
+
+        // 3. Optional TEXCOORD_0 when per-vertex UVs exist
+        let uv_acc = if mesh.uvs.len() == nv * 2 {
+            align4(&mut bin, 0x00);
+            let uv_offset = bin.len();
+            let mut uv_min = [f32::INFINITY; 2];
+            let mut uv_max = [f32::NEG_INFINITY; 2];
+            for c in mesh.uvs.chunks_exact(2) {
+                let u = if c[0].is_finite() { c[0] } else { 0.0 };
+                let v = if c[1].is_finite() { 1.0 - c[1] } else { 0.0 };
+                uv_min[0] = uv_min[0].min(u);
+                uv_min[1] = uv_min[1].min(v);
+                uv_max[0] = uv_max[0].max(u);
+                uv_max[1] = uv_max[1].max(v);
+                bin.extend_from_slice(&u.to_le_bytes());
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+            let uv_len = bin.len() - uv_offset;
+            let uv_bv = buffer_views.len();
+            buffer_views.push(json!({
+                "buffer": 0,
+                "byteOffset": uv_offset,
+                "byteLength": uv_len,
+                "target": GLTF_ARRAY_BUFFER
+            }));
+            let acc_idx = accessors.len();
+            accessors.push(json!({
+                "bufferView": uv_bv,
+                "byteOffset": 0,
+                "componentType": GLTF_FLOAT,
+                "count": nv,
+                "type": "VEC2",
+                "min": [uv_min[0], uv_min[1]],
+                "max": [uv_max[0], uv_max[1]]
+            }));
+            Some(acc_idx)
+        } else {
+            None
+        };
+
+        // 4. INDICES bufferView + accessor
+        align4(&mut bin, 0x00);
+        let idx_offset = bin.len();
+        for &v_i in &valid_indices {
+            bin.extend_from_slice(&v_i.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_offset;
+        let idx_bv = buffer_views.len();
+        buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": idx_offset,
+            "byteLength": idx_len,
+            "target": GLTF_ELEMENT_ARRAY_BUFFER
+        }));
+        let idx_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": idx_bv,
+            "byteOffset": 0,
+            "componentType": GLTF_UNSIGNED_INT,
+            "count": valid_indices.len(),
+            "type": "SCALAR",
+            "min": [min_idx],
+            "max": [max_idx]
+        }));
+
+        // 5. PBR Material
+        let mat_idx = materials.len();
+        materials.push(json!({
+            "name": format!("{name}_material"),
+            "doubleSided": true,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [
+                    srgb_u8_to_linear(item.color[0]),
+                    srgb_u8_to_linear(item.color[1]),
+                    srgb_u8_to_linear(item.color[2]),
+                    1.0
+                ],
+                "metallicFactor": item.metallic.clamp(0.0, 1.0),
+                "roughnessFactor": item.roughness.clamp(0.0, 1.0)
+            }
+        }));
+
+        // 6. Mesh & Scene Node
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("POSITION".to_string(), json!(pos_acc));
+        attrs.insert("NORMAL".to_string(), json!(norm_acc));
+        if let Some(tc_acc) = uv_acc {
+            attrs.insert("TEXCOORD_0".to_string(), json!(tc_acc));
+        }
+
+        let mesh_idx = meshes.len();
+        meshes.push(json!({
+            "name": name,
+            "primitives": [{
+                "attributes": Value::Object(attrs),
+                "indices": idx_acc,
+                "material": mat_idx,
+                "mode": 4
+            }]
+        }));
+
+        let node_idx = nodes.len();
+        nodes.push(json!({
+            "name": name,
+            "mesh": mesh_idx
+        }));
+        scene_node_indices.push(node_idx);
+    }
+
+    // Pad BIN chunk with 0x00 to 4-byte alignment.
+    align4(&mut bin, 0x00);
+
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "asset".to_string(),
+        json!({
+            "version": "2.0",
+            "generator": "Ceros NURBS / B-Rep"
+        }),
+    );
+    root.insert("scene".to_string(), json!(0));
+    root.insert(
+        "scenes".to_string(),
+        json!([{
+            "name": "Scene",
+            "nodes": scene_node_indices
+        }]),
+    );
+
+    if !nodes.is_empty() {
+        root.insert("nodes".to_string(), Value::Array(nodes));
+        root.insert("meshes".to_string(), Value::Array(meshes));
+        root.insert("materials".to_string(), Value::Array(materials));
+        root.insert("accessors".to_string(), Value::Array(accessors));
+        root.insert("bufferViews".to_string(), Value::Array(buffer_views));
+        root.insert(
+            "buffers".to_string(),
+            json!([{ "byteLength": bin.len() }]),
+        );
+    }
+
+    let mut json_bytes =
+        serde_json::to_vec(&Value::Object(root)).expect("glTF JSON serialization must succeed");
+    // Pad JSON chunk with ASCII space (0x20) to 4-byte boundary.
+    align4(&mut json_bytes, 0x20);
+
+    let bin_chunk_total = if bin.is_empty() { 0 } else { 8 + bin.len() };
+    let total_len = 12 + 8 + json_bytes.len() + bin_chunk_total;
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+    out.extend_from_slice(&GLB_VERSION.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+
+    // Chunk 0: JSON
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+
+    // Chunk 1: BIN (when geometry buffers are present)
+    if !bin.is_empty() {
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
+        out.extend_from_slice(&bin);
+    }
+
+    out
+}
+
+#[inline]
+fn align4(buf: &mut Vec<u8>, pad_byte: u8) {
+    while buf.len() % 4 != 0 {
+        buf.push(pad_byte);
+    }
+}
+
+/// Export `items` into a standard Binary STL buffer (80-byte header + `u32` triangle count + 50-byte records).
+pub fn export_stl(items: &[RenderItem]) -> Vec<u8> {
+    let mut tri_count: u32 = 0;
+    for item in items {
+        if let Some(mesh) = &item.mesh {
+            let nv = mesh.vertex_count();
+            for tri in mesh.indices.chunks_exact(3) {
+                if (tri[0] as usize) < nv && (tri[1] as usize) < nv && (tri[2] as usize) < nv {
+                    tri_count = tri_count.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(84 + (tri_count as usize) * 50);
+
+    // 80-byte header (intentionally does NOT begin with "solid" so slicers always parse as binary STL).
+    let mut header = [0u8; 80];
+    let title = b"CEROS Binary STL Export (Z-up)";
+    header[..title.len()].copy_from_slice(title);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&tri_count.to_le_bytes());
+
+    for item in items {
+        let Some(mesh) = &item.mesh else {
+            continue;
+        };
+        let nv = mesh.vertex_count();
+        for tri in mesh.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let p0 = [
+                mesh.positions[i0 * 3],
+                mesh.positions[i0 * 3 + 1],
+                mesh.positions[i0 * 3 + 2],
+            ];
+            let p1 = [
+                mesh.positions[i1 * 3],
+                mesh.positions[i1 * 3 + 1],
+                mesh.positions[i1 * 3 + 2],
+            ];
+            let p2 = [
+                mesh.positions[i2 * 3],
+                mesh.positions[i2 * 3 + 1],
+                mesh.positions[i2 * 3 + 2],
+            ];
+
+            let p0d = [p0[0] as f64, p0[1] as f64, p0[2] as f64];
+            let p1d = [p1[0] as f64, p1[1] as f64, p1[2] as f64];
+            let p2d = [p2[0] as f64, p2[1] as f64, p2[2] as f64];
+            let n = v3_normalize(v3_cross(v3_sub(p1d, p0d), v3_sub(p2d, p0d)));
+
+            for &nf in &[n[0] as f32, n[1] as f32, n[2] as f32] {
+                out.extend_from_slice(&nf.to_le_bytes());
+            }
+            for v in [p0, p1, p2] {
+                for c in v {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&0u16.to_le_bytes());
+        }
+    }
+
+    out
+}
+
+/// Export `items` into Wavefront `.obj` format supporting named objects (`o <name>`),
+/// mesh vertices/normals/UVs/faces (`v`, `vn`, `vt`, `f`), and 3D polyline curves (`l`).
+pub fn export_obj(items: &[RenderItem]) -> String {
+    let mut out = String::from("# CEROS Wavefront OBJ Export\n");
+    let mut v_offset = 0usize;
+    let mut vt_offset = 0usize;
+    let mut vn_offset = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let has_mesh = item
+            .mesh
+            .as_ref()
+            .map(|m| m.vertex_count() > 0)
+            .unwrap_or(false);
+        let has_curve = item
+            .curve
+            .as_ref()
+            .map(|c| c.positions.len() >= 6)
+            .unwrap_or(false);
+
+        if !has_mesh && !has_curve {
+            continue;
+        }
+
+        let obj_name = sanitize_obj_name(&item.name, idx);
+        let _ = writeln!(out, "o {obj_name}");
+
+        if let Some(mesh) = &item.mesh {
+            let nv = mesh.vertex_count();
+            if nv > 0 {
+                let has_uvs = mesh.uvs.len() == nv * 2;
+                let has_normals = mesh.normals.len() == nv * 3;
+
+                for c in mesh.positions.chunks_exact(3) {
+                    let _ = writeln!(
+                        out,
+                        "v {} {} {}",
+                        fmt_obj_f32(c[0]),
+                        fmt_obj_f32(c[1]),
+                        fmt_obj_f32(c[2])
+                    );
+                }
+
+                if has_uvs {
+                    for c in mesh.uvs.chunks_exact(2) {
+                        let _ = writeln!(out, "vt {} {}", fmt_obj_f32(c[0]), fmt_obj_f32(c[1]));
+                    }
+                }
+
+                if has_normals {
+                    for c in mesh.normals.chunks_exact(3) {
+                        let _ = writeln!(
+                            out,
+                            "vn {} {} {}",
+                            fmt_obj_f32(c[0]),
+                            fmt_obj_f32(c[1]),
+                            fmt_obj_f32(c[2])
+                        );
+                    }
+                }
+
+                for tri in mesh.indices.chunks_exact(3) {
+                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if i0 >= nv || i1 >= nv || i2 >= nv {
+                        continue;
+                    }
+                    let (v0, v1, v2) = (v_offset + i0 + 1, v_offset + i1 + 1, v_offset + i2 + 1);
+                    match (has_uvs, has_normals) {
+                        (true, true) => {
+                            let (t0, t1, t2) =
+                                (vt_offset + i0 + 1, vt_offset + i1 + 1, vt_offset + i2 + 1);
+                            let (n0, n1, n2) =
+                                (vn_offset + i0 + 1, vn_offset + i1 + 1, vn_offset + i2 + 1);
+                            let _ = writeln!(out, "f {v0}/{t0}/{n0} {v1}/{t1}/{n1} {v2}/{t2}/{n2}");
+                        }
+                        (false, true) => {
+                            let (n0, n1, n2) =
+                                (vn_offset + i0 + 1, vn_offset + i1 + 1, vn_offset + i2 + 1);
+                            let _ = writeln!(out, "f {v0}//{n0} {v1}//{n1} {v2}//{n2}");
+                        }
+                        (true, false) => {
+                            let (t0, t1, t2) =
+                                (vt_offset + i0 + 1, vt_offset + i1 + 1, vt_offset + i2 + 1);
+                            let _ = writeln!(out, "f {v0}/{t0} {v1}/{t1} {v2}/{t2}");
+                        }
+                        (false, false) => {
+                            let _ = writeln!(out, "f {v0} {v1} {v2}");
+                        }
+                    }
+                }
+
+                v_offset += nv;
+                if has_uvs {
+                    vt_offset += nv;
+                }
+                if has_normals {
+                    vn_offset += nv;
+                }
+            }
+        }
+
+        if let Some(curve) = &item.curve {
+            let nc = curve.positions.len() / 3;
+            if nc >= 2 {
+                for c in curve.positions.chunks_exact(3) {
+                    let _ = writeln!(
+                        out,
+                        "v {} {} {}",
+                        fmt_obj_f32(c[0]),
+                        fmt_obj_f32(c[1]),
+                        fmt_obj_f32(c[2])
+                    );
+                }
+                out.push('l');
+                for k in 0..nc {
+                    let _ = write!(out, " {}", v_offset + k + 1);
+                }
+                out.push('\n');
+                v_offset += nc;
+            }
+        }
+    }
+
+    out
+}
+
+fn sanitize_obj_name(raw: &str, fallback_idx: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return format!("object_{fallback_idx}");
+    }
+    trimmed
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn fmt_obj_f32(v: f32) -> String {
+    let v = if !v.is_finite() || v.abs() < 1e-12 {
+        0.0
+    } else {
+        v
+    };
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ceros_core::{MeshData, PolylineData};
+
+    fn sample_quad_prism() -> MeshData {
+        // Simple 4-vertex tetrahedron in Z-up:
+        // v0=(0,0,0), v1=(10,0,0), v2=(0,20,0), v3=(0,0,30)
+        MeshData {
+            positions: vec![
+                0.0, 0.0, 0.0, // v0
+                10.0, 0.0, 0.0, // v1
+                0.0, 20.0, 0.0, // v2
+                0.0, 0.0, 30.0, // v3
+            ],
+            normals: vec![
+                -0.57735026, -0.57735026, -0.57735026,
+                1.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
+                0.0, 0.0, 1.0,
+            ],
+            uvs: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            indices: vec![
+                0, 2, 1, // bottom (-Z)
+                0, 1, 3, // front (-Y)
+                1, 2, 3, // slanted (+X,+Y,+Z)
+                2, 0, 3, // left (-X)
+            ],
+        }
+    }
+
+    #[test]
+    fn glb_export_has_valid_headers_alignment_json_and_z_up_to_y_up_conversion() {
+        let item = RenderItem::from_mesh("TetraPart", sample_quad_prism(), [255, 128, 0])
+            .with_material(0.35, 0.6);
+
+        // Scale millimeters to meters (`0.001`)
+        let glb = export_glb(&[item], 0.001);
+        assert!(glb.len() >= 28);
+        assert_eq!(glb.len() % 4, 0, "GLB total length must be 4-byte aligned");
+
+        let magic = u32::from_le_bytes(glb[0..4].try_into().unwrap());
+        let version = u32::from_le_bytes(glb[4..8].try_into().unwrap());
+        let total_len = u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize;
+        assert_eq!(magic, 0x4654_6C67);
+        assert_eq!(version, 2);
+        assert_eq!(total_len, glb.len());
+
+        // Chunk 0: JSON
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json_type = u32::from_le_bytes(glb[16..20].try_into().unwrap());
+        assert_eq!(json_len % 4, 0, "JSON chunk must be 4-byte aligned");
+        assert_eq!(json_type, 0x4E4F_534A);
+        let json_slice = &glb[20..20 + json_len];
+        // Any trailing padding bytes after `}` must be `0x20` (ASCII space)
+        for &b in json_slice.iter().rev().take_while(|&&b| b != b'}') {
+            assert_eq!(b, 0x20, "JSON chunk padding must be 0x20");
+        }
+
+        let parsed: Value = serde_json::from_slice(json_slice).expect("valid glTF 2.0 JSON");
+        assert_eq!(parsed["asset"]["version"], "2.0");
+        assert_eq!(parsed["nodes"][0]["name"], "TetraPart");
+        assert_eq!(parsed["meshes"][0]["name"], "TetraPart");
+
+        // Verify PBR material factors
+        let pbr = &parsed["materials"][0]["pbrMetallicRoughness"];
+        assert!((pbr["metallicFactor"].as_f64().unwrap() - 0.35).abs() < 1e-5);
+        assert!((pbr["roughnessFactor"].as_f64().unwrap() - 0.6).abs() < 1e-5);
+        let base_col = pbr["baseColorFactor"].as_array().unwrap();
+        assert!((base_col[0].as_f64().unwrap() - 1.0).abs() < 1e-5);
+        assert!((base_col[1].as_f64().unwrap() - 0.21586).abs() < 1e-3); // linear sRGB of 128/255
+        assert_eq!(base_col[2].as_f64().unwrap(), 0.0);
+
+        // Verify Z-up `(x, y, z)` -> glTF Y-up `(x, z, -y)` * `0.001`:
+        // Input X in `[0, 10]`, Y in `[0, 20]`, Z in `[0, 30]`
+        // => glTF X in `[0, 0.01]`, Y in `[0, 0.03]`, Z in `[-0.02, 0.0]`
+        let pos_acc = &parsed["accessors"][0];
+        let pos_min = pos_acc["min"].as_array().unwrap();
+        let pos_max = pos_acc["max"].as_array().unwrap();
+        assert!((pos_min[0].as_f64().unwrap() - 0.0).abs() < 1e-6);
+        assert!((pos_max[0].as_f64().unwrap() - 0.01).abs() < 1e-6);
+        assert!((pos_min[1].as_f64().unwrap() - 0.0).abs() < 1e-6);
+        assert!((pos_max[1].as_f64().unwrap() - 0.03).abs() < 1e-6);
+        assert!((pos_min[2].as_f64().unwrap() - (-0.02)).abs() < 1e-6);
+        assert!((pos_max[2].as_f64().unwrap() - 0.0).abs() < 1e-6);
+
+        // Chunk 1: BIN
+        let bin_header = 20 + json_len;
+        let bin_len = u32::from_le_bytes(glb[bin_header..bin_header + 4].try_into().unwrap()) as usize;
+        let bin_type = u32::from_le_bytes(glb[bin_header + 4..bin_header + 8].try_into().unwrap());
+        assert_eq!(bin_len % 4, 0, "BIN chunk must be 4-byte aligned");
+        assert_eq!(bin_type, 0x004E_4942);
+        assert_eq!(bin_header + 8 + bin_len, glb.len());
+        assert_eq!(parsed["buffers"][0]["byteLength"].as_u64().unwrap() as usize, bin_len);
+
+        // Empty scene GLB should also be valid and 4-byte aligned
+        let empty_glb = export_glb(&[], 1.0);
+        assert_eq!(empty_glb.len() % 4, 0);
+        assert_eq!(
+            u32::from_le_bytes(empty_glb[0..4].try_into().unwrap()),
+            0x4654_6C67
+        );
+    }
+
+    #[test]
+    fn stl_export_matches_binary_layout_and_triangle_count() {
+        let a = RenderItem::from_mesh("PartA", sample_quad_prism(), [180, 180, 180]);
+        let b = RenderItem::from_mesh("PartB", sample_quad_prism(), [120, 160, 200]);
+
+        let stl = export_stl(&[a, b]);
+        // 2 tetrahedra x 4 triangles = 8 triangles -> 84 + 8 * 50 = 484 bytes
+        assert_eq!(stl.len(), 84 + 8 * 50);
+        assert!(!stl[0..5].eq_ignore_ascii_case(b"solid"));
+        let tri_count = u32::from_le_bytes(stl[80..84].try_into().unwrap());
+        assert_eq!(tri_count, 8);
+
+        // Verify first facet normal is unit length (0, 0, -1) for bottom face `(0,0,0),(0,20,0),(10,0,0)`
+        let nx = f32::from_le_bytes(stl[84..88].try_into().unwrap());
+        let ny = f32::from_le_bytes(stl[88..92].try_into().unwrap());
+        let nz = f32::from_le_bytes(stl[92..96].try_into().unwrap());
+        assert!((nx.abs() + ny.abs()) < 1e-6);
+        assert!((nz - (-1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn obj_export_supports_multiple_named_meshes_and_3d_curves() {
+        let part1 = RenderItem::from_mesh("Vase Body", sample_quad_prism(), [100, 140, 180]);
+        let bare_tri = MeshData {
+            positions: vec![0.0, 0.0, 5.0, 2.0, 0.0, 5.0, 0.0, 2.0, 5.0],
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: vec![0, 1, 2],
+        };
+        let part2 = RenderItem::from_mesh("CapPlate", bare_tri, [200, 200, 200]);
+        let curve = RenderItem::from_curve(
+            "ProfileCurve",
+            PolylineData {
+                positions: vec![1.5, 0.0, 0.0, 2.25, 0.0, 2.5, 1.8, 0.0, 5.0],
+            },
+            [40, 40, 40],
+        );
+
+        let obj = export_obj(&[part1, part2, curve]);
+        assert!(obj.contains("o Vase_Body\n"));
+        assert!(obj.contains("f 1/1/1 3/3/3 2/2/2\n"));
+        assert!(obj.contains("o CapPlate\n"));
+        // CapPlate vertices start after Vase_Body's 4 vertices -> 1-based indices 5, 6, 7 (no vt/vn)
+        assert!(obj.contains("f 5 6 7\n"));
+        assert!(obj.contains("o ProfileCurve\n"));
+        // ProfileCurve vertices start after 4 + 3 = 7 mesh vertices -> `l 8 9 10`
+        assert!(obj.contains("l 8 9 10\n"));
+    }
+
+    #[test]
+    fn glb_export_computes_unit_normals_when_mesh_normals_are_empty() {
+        let mut mesh = sample_quad_prism();
+        mesh.normals.clear();
+        mesh.uvs.clear();
+        let item = RenderItem::from_mesh("NoNormalsMesh", mesh, [100, 150, 200]);
+        let glb = export_glb(&[item], 1.0);
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let parsed: Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let norm_bv = &parsed["bufferViews"][1];
+        let offset = norm_bv["byteOffset"].as_u64().unwrap() as usize;
+        let length = norm_bv["byteLength"].as_u64().unwrap() as usize;
+        assert_eq!(length, 4 * 12);
+        let bin_start = 20 + json_len + 8;
+        let norm_bytes = &glb[bin_start + offset..bin_start + offset + length];
+        for c in norm_bytes.chunks_exact(12) {
+            let nx = f32::from_le_bytes(c[0..4].try_into().unwrap());
+            let ny = f32::from_le_bytes(c[4..8].try_into().unwrap());
+            let nz = f32::from_le_bytes(c[8..12].try_into().unwrap());
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "expected unit glTF normal, got len={len}");
+        }
+    }
+}

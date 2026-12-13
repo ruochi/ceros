@@ -28,6 +28,12 @@ serde_json = "1.0"
 miniz_oxide = "0.8"
 base64 = "0.22"
 
+[profile.dev.package.ceros-core]
+opt-level = 2
+
+[profile.dev.package.ceros-brep]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
