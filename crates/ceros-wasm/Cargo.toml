@@ -1,0 +1,18 @@
+[package]
+name = "ceros-wasm"
+description = "WebAssembly bindings for Ceros NURBS & B-Rep CAD engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ceros-core = { path = "../ceros-core" }
+ceros-brep = { path = "../ceros-brep" }
+ceros-lang = { path = "../ceros-lang" }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"

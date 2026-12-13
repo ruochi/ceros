@@ -1,0 +1,13 @@
+[package]
+name = "ceros-lang"
+description = "Transactional document session and bilingual rhinoscriptsyntax interpreter for Ceros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ceros-core = { path = "../ceros-core" }
+ceros-brep = { path = "../ceros-brep" }
+serde.workspace = true
+serde_json.workspace = true

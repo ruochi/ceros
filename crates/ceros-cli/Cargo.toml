@@ -1,0 +1,19 @@
+[package]
+name = "ceros-cli"
+description = "Headless NURBS & B-Rep CAD CLI and stdio MCP server for AI agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ceros"
+path = "src/main.rs"
+
+[dependencies]
+ceros-core = { path = "../ceros-core" }
+ceros-brep = { path = "../ceros-brep" }
+ceros-lang = { path = "../ceros-lang" }
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true

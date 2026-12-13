@@ -1,0 +1,9 @@
+[package]
+name = "ceros-core"
+description = "Zero-dependency double-precision NURBS curve & surface kernel for Ceros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
