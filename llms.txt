@@ -1,0 +1,20 @@
+# Ceros
+
+> Zero-GPU, pure-Rust rational NURBS & Trimmed B-Rep CAD engine (~2.0 MB native CLI / stdio MCP server, ~1.8 MB WASM, MIT license) built for AI agents — speaking Rhino's `rhinoscriptsyntax` (`rs.*`) natively in both Python and JavaScript.
+
+## Core Documentation
+
+- [README.md](https://raw.githubusercontent.com/ruochi/ceros/main/README.md): Overview, comparison matrix, export formats, CLI & MCP quickstart.
+- [SKILL.md](https://raw.githubusercontent.com/ruochi/ceros/main/SKILL.md): Drop-in AI Agent Skill instructions for 1-turn CAD generation, visual inspection, and craftsmanship linting.
+- [docs/agent-setup.md](https://raw.githubusercontent.com/ruochi/ceros/main/docs/agent-setup.md): Autonomous installation & MCP setup runbook for coding agents.
+- [docs/RHINO_DIFF.md](https://raw.githubusercontent.com/ruochi/ceros/main/docs/RHINO_DIFF.md): Exact compatibility notes and behavioral differences vs stock Rhino `rhinoscriptsyntax`.
+- [ROADMAP.md](https://raw.githubusercontent.com/ruochi/ceros/main/ROADMAP.md): What works today (`v0.1.0`), current limitations / unimplemented features, and upcoming milestones.
+- [AGENTS.md](https://raw.githubusercontent.com/ruochi/ceros/main/AGENTS.md): Workspace crate architecture (`ceros-core`, `ceros-brep`, `ceros-lang`, `ceros-cli`, `ceros-wasm`).
+
+## Example Scripts
+
+- [examples/flange.js](https://raw.githubusercontent.com/ruochi/ceros/main/examples/flange.js): Machined steel flange with B-Rep booleans and semantic `"top_rim"` rolling-ball fillet.
+- [examples/l_bracket.py](https://raw.githubusercontent.com/ruochi/ceros/main/examples/l_bracket.py): Extruded L-polyline with automatic `CreaseSplitting`, `"concave"` fillet, and bolt bore.
+- [examples/mug_assembly.py](https://raw.githubusercontent.com/ruochi/ceros/main/examples/mug_assembly.py): Multi-part ceramic mug + copper coaster assembly with `PlaceOn` and `CONTACT` lint verification.
+- [examples/twisted_bottle.py](https://raw.githubusercontent.com/ruochi/ceros/main/examples/twisted_bottle.py): Multi-section twisted 4-lobed cubic NURBS loft + boolean neck and inner bore.
+- [examples/vase.py](https://raw.githubusercontent.com/ruochi/ceros/main/examples/vase.py): Revolved freeform NURBS profile thickened into a closed solid shell (`OffsetSurface`).
