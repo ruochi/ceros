@@ -1,4 +1,13 @@
 export type CerosView = "quad" | "perspective" | "top" | "front" | "right" | "iso";
+export type CerosRenderStyle =
+  | "studio"
+  | "diag"
+  | "topo"
+  | "zebra"
+  | "ruler"
+  | "xray"
+  | "section"
+  | "selectors";
 export type CerosUnit = "mm" | "cm" | "m" | "inch";
 export type CerosExportFormat = "step" | "3dm" | "3mf" | "glb" | "stl" | "obj" | "svg" | "png" | "onbrep";
 export type CerosImportFormat = "step" | "stp" | "3dm" | "stl" | "obj";
@@ -110,7 +119,13 @@ export class CerosSession {
   txStatus(): { checkpoints: string[]; undo_depth: number; active_objects: number };
   deleteObjects(ids: string[]): { deleted: number };
   clearDocument(): { cleared: boolean };
-  renderPng(view?: CerosView, width?: number, height?: number, ids?: string[]): Uint8Array;
+  renderPng(
+    view?: CerosView,
+    width?: number,
+    height?: number,
+    ids?: string[],
+    style?: CerosRenderStyle
+  ): Uint8Array;
   drawSvg(title?: string, ids?: string[]): string;
   exportBytes(format: CerosExportFormat, opts?: ExportOptions): Uint8Array;
   exportWithMeta(

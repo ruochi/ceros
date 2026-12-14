@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ceros_brep::{BlueprintOptions, StepUnit, ViewKind};
+use ceros_brep::{BlueprintOptions, RenderStyle, StepUnit, ViewKind};
 use ceros_core::errors::{fail_hint, NurbsError, NurbsResult};
 use ceros_lang::Document;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ pub struct ExportRequest<'a> {
     pub format_override: Option<&'a str>,
     pub unit: StepUnit,
     pub view: ViewKind,
+    pub style: RenderStyle,
     pub width: u32,
     pub height: u32,
     pub title: Option<&'a str>,
@@ -139,7 +140,7 @@ pub fn write_export(doc: &Document, req: &ExportRequest<'_>) -> NurbsResult<Expo
             }
             doc.draw_svg(Some(&opts), req.ids)?.into_bytes()
         }
-        "png" => doc.render_png(req.view, req.width, req.height, req.ids)?,
+        "png" => doc.render_png_styled(req.view, req.style, req.width, req.height, req.ids)?,
         "onbrep" => {
             let val = doc.export_on_brep_json(req.ids)?;
             serde_json::to_vec_pretty(&val)

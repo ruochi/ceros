@@ -7,8 +7,10 @@
 
 use ceros_core::massprops::{closed_volume, surface_area};
 use ceros_core::measure::curve_length;
+use ceros_core::mesh_types::TessellateOptions;
 use ceros_core::surface::SurfaceData;
-use ceros_core::vec::{length, scale, sub, Vec3};
+use ceros_core::tessellate::tessellate_surface;
+use ceros_core::vec::{add, cross, dot, length, normalize, scale, sub, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::brep::{
@@ -31,6 +33,9 @@ pub struct ObjectLint {
     pub faces: usize,
     pub area: Option<f64>,
     pub volume: Option<f64>,
+    /// Estimated minimum opposing-wall thickness in mm for closed solids (DFM manufacturability check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wall: Option<f64>,
     pub bbox_min: Vec3,
     pub bbox_max: Vec3,
     pub issues: Vec<String>,
@@ -287,6 +292,7 @@ pub fn lint_objects(objects: &[ModelObject], tol: f64) -> LintReport {
                     faces: 0,
                     area: None,
                     volume: None,
+                    min_wall: None,
                     bbox_min,
                     bbox_max,
                     issues,
@@ -575,6 +581,7 @@ fn audit_face_object(
                 faces: 0,
                 area: Some(0.0),
                 volume: None,
+                min_wall: None,
                 bbox_min,
                 bbox_max,
                 issues,
@@ -616,6 +623,7 @@ fn audit_face_object(
                 faces: faces.len(),
                 area: Some(total_area),
                 volume: None,
+                min_wall: None,
                 bbox_min,
                 bbox_max,
                 issues,
@@ -649,6 +657,7 @@ fn audit_face_object(
                     faces: faces.len(),
                     area: Some(total_area),
                     volume: Some(vol),
+                    min_wall: None,
                     bbox_min,
                     bbox_max,
                     issues,
@@ -656,6 +665,18 @@ fn audit_face_object(
                 signs,
                 false,
             );
+        }
+
+        let sm_for_wall = solid_mesh(faces, Some(tol));
+        let min_wall =
+            estimate_min_wall_thickness(faces, &signs, &sm_for_wall, bbox_min, bbox_max, tol);
+        if let Some(mw) = min_wall {
+            if mw < 0.60 {
+                *warning_count += 1;
+                issues.push(format!(
+                    "WARNING: DFM thin wall ({mw:.2} mm < 0.60 mm) detected on '{label}' — fragile for CNC / FDM 3D printing."
+                ));
+            }
         }
 
         (
@@ -669,6 +690,7 @@ fn audit_face_object(
                 faces: faces.len(),
                 area: Some(total_area),
                 volume: Some(vol),
+                min_wall,
                 bbox_min,
                 bbox_max,
                 issues,
@@ -694,6 +716,7 @@ fn audit_face_object(
                 faces: faces.len(),
                 area: Some(total_area),
                 volume: None,
+                min_wall: None,
                 bbox_min,
                 bbox_max,
                 issues,
@@ -701,5 +724,141 @@ fn audit_face_object(
             vec![1.0; faces.len()],
             false,
         )
+    }
+}
+
+/// Estimate minimum opposing-wall thickness across a closed solid via inward normal raycasts.
+fn estimate_min_wall_thickness(
+    faces: &[NurbsSurface],
+    signs: &[f64],
+    sm: &SolidMesh,
+    bbox_min: Vec3,
+    bbox_max: Vec3,
+    tol: f64,
+) -> Option<f64> {
+    let diag = length(sub(bbox_max, bbox_min));
+    if !diag.is_finite() || diag <= tol * 10.0 {
+        return None;
+    }
+
+    let opts = TessellateOptions {
+        tolerance: Some((diag * 0.001).max(tol * 2.0)),
+        max_divisions: Some(32),
+    };
+    let mut tris: Vec<(Vec3, Vec3, Vec3, Vec3, usize)> = Vec::new();
+    let mut face_areas: Vec<f64> = Vec::with_capacity(faces.len());
+
+    for (fi, f) in faces.iter().enumerate() {
+        let sign = signs.get(fi).copied().unwrap_or(1.0);
+        let m = tessellate_surface(&f.data, f.trim.as_ref(), opts);
+        let mut fa = 0.0;
+        for tri in m.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize * 3, tri[1] as usize * 3, tri[2] as usize * 3);
+            let a = [m.positions[i0] as f64, m.positions[i0 + 1] as f64, m.positions[i0 + 2] as f64];
+            let b = [m.positions[i1] as f64, m.positions[i1 + 1] as f64, m.positions[i1 + 2] as f64];
+            let c = [m.positions[i2] as f64, m.positions[i2 + 1] as f64, m.positions[i2 + 2] as f64];
+            let cr = cross(sub(b, a), sub(c, a));
+            let len_cr = length(cr);
+            if len_cr <= 1e-12 {
+                continue;
+            }
+            fa += 0.5 * len_cr;
+            let n_tri = scale(cr, 1.0 / len_cr);
+            let n0 = [
+                m.normals.get(i0).copied().unwrap_or(0.0) as f64,
+                m.normals.get(i0 + 1).copied().unwrap_or(0.0) as f64,
+                m.normals.get(i0 + 2).copied().unwrap_or(0.0) as f64,
+            ];
+            let out_n = if length(n0) > 0.5 {
+                normalize(scale(n0, sign))
+            } else {
+                scale(n_tri, sign)
+            };
+            tris.push((a, b, c, out_n, fi));
+        }
+        face_areas.push(fa);
+    }
+
+    if tris.is_empty() {
+        return None;
+    }
+
+    let min_significant_area = (diag * 0.03).powi(2);
+    let ray_eps = (tol * 25.0).max(2e-4);
+    let mut min_wall = f64::INFINITY;
+    let stride = (faces.len() / 32).max(1);
+
+    for (fi, f) in faces.iter().enumerate().step_by(stride) {
+        if face_areas[fi] < min_significant_area {
+            continue;
+        }
+        let sign = signs.get(fi).copied().unwrap_or(1.0);
+        let (p, raw_n, _) = crate::brep::face_sample(f);
+        let out_n = normalize(scale(raw_n, sign));
+        if length(out_n) < 0.5 {
+            continue;
+        }
+        let dir = scale(out_n, -1.0);
+        let orig = add(p, scale(dir, ray_eps));
+        let mut nearest_t = f64::INFINITY;
+        let mut nearest_out_n = [0.0; 3];
+        let mut nearest_fi = fi;
+
+        for &(a, b, c, t_out_n, tri_fi) in &tris {
+            if tri_fi == fi {
+                continue;
+            }
+            if let Some(t) = ray_triangle_hit(orig, dir, a, b, c) {
+                if t > ray_eps && t < nearest_t {
+                    nearest_t = t;
+                    nearest_out_n = t_out_n;
+                    nearest_fi = tri_fi;
+                }
+            }
+        }
+
+        if nearest_t.is_finite()
+            && face_areas[nearest_fi] >= min_significant_area * 0.25
+            && dot(out_n, nearest_out_n) < -0.75
+        {
+            let mid = add(orig, scale(dir, 0.5 * nearest_t));
+            if point_in_solid(mid, sm) {
+                min_wall = min_wall.min(nearest_t + ray_eps);
+            }
+        }
+    }
+
+    if min_wall.is_finite() {
+        Some((min_wall * 1000.0).round() / 1000.0)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn ray_triangle_hit(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64> {
+    let e1 = sub(b, a);
+    let e2 = sub(c, a);
+    let pvec = cross(dir, e2);
+    let det = dot(e1, pvec);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = sub(orig, a);
+    let u = dot(tvec, pvec) * inv_det;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qvec = cross(tvec, e1);
+    let v = dot(dir, qvec) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = dot(e2, qvec) * inv_det;
+    if t > 0.0 {
+        Some(t)
+    } else {
+        None
     }
 }

@@ -257,6 +257,7 @@ let session = null;
 let currentSlug = PRESETS[0].slug;
 let activeTab = "3d";
 let activePngView = "quad";
+let activePngStyle = "studio";
 let pngObjectUrl = null;
 let sceneGeneration = 0;
 
@@ -501,12 +502,14 @@ async function render3dViewport() {
 
 function renderPngViewport() {
   if (!session) return;
-  let url = viewCache.pngViews.get(activePngView);
+  const cacheKey = `${activePngStyle}:${activePngView}`;
+  let url = viewCache.pngViews.get(cacheKey);
   if (!url) {
-    const pngBytes = session.renderPng(activePngView, 1120, 840);
+    const [w, h] = activePngStyle === "diag" ? [1600, 1200] : [1120, 840];
+    const pngBytes = session.renderPng(activePngView, w, h, undefined, activePngStyle);
     const blob = new Blob([pngBytes], { type: "image/png" });
     url = URL.createObjectURL(blob);
-    viewCache.pngViews.set(activePngView, url);
+    viewCache.pngViews.set(cacheKey, url);
   }
   studioPngImg.src = url;
 }
@@ -850,6 +853,18 @@ for (const subBtn of document.querySelectorAll("[data-png-view]")) {
     activePngView = view;
     for (const b of document.querySelectorAll("[data-png-view]")) {
       b.classList.toggle("active", b === subBtn);
+    }
+    renderPngViewport();
+  });
+}
+
+for (const styleBtn of document.querySelectorAll("[data-png-style]")) {
+  styleBtn.addEventListener("click", () => {
+    const st = styleBtn.getAttribute("data-png-style");
+    if (!st) return;
+    activePngStyle = st;
+    for (const b of document.querySelectorAll("[data-png-style]")) {
+      b.classList.toggle("active", b === styleBtn);
     }
     renderPngViewport();
   });

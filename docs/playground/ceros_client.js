@@ -391,10 +391,11 @@ export class CerosSession {
    * @param {string[]} [ids]
    * @returns {Uint8Array}
    */
-  renderPng(view = "quad", width = 1024, height = 768, ids) {
+  renderPng(view = "quad", width = 1024, height = 768, ids, style = "studio") {
     return this.#callBytes({
       op: "render_png",
       view,
+      style,
       width,
       height,
       ...(ids ? { ids } : {}),

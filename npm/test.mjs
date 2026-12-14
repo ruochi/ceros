@@ -89,9 +89,14 @@ broken = rs.AddCircle([0, 0, 0], -5)
   assert.equal(bad.run.rolled_back, true);
   assert.equal(session.listObjects().length, 2, "failed turn rolled back cleanly");
 
-  // Binary & vector exports
+  // Binary & vector exports + multi-channel AI visual diagnostic render styles
   const png = session.renderPng("quad", 320, 240);
   assert.deepEqual(Array.from(png.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  for (const style of ["diag", "topo", "zebra", "ruler", "xray", "section", "selectors"]) {
+    const diagPng = session.renderPng("iso", 360, 270, style);
+    assert.deepEqual(Array.from(diagPng.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    assert.ok(diagPng.byteLength > 1500, `expected non-trivial PNG for style=${style}`);
+  }
 
   const svg = session.drawSvg("coaster_puck_assembly");
   assert.ok(svg.includes("<svg"));

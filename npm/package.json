@@ -1,6 +1,6 @@
 {
   "name": "ceros",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-GPU NURBS & Trimmed B-Rep CAD engine, bilingual Rhino Python + JS CLI, and MCP server powered by WebAssembly",
   "type": "module",
   "license": "MIT",

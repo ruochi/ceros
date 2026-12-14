@@ -2,6 +2,7 @@
 //! 3-point PBR-lite shading, ground-plane grid & contact shadow, SSAO-lite,
 //! depth-normal silhouette edges, 3D curves/B-Rep edges, and pure-Rust PNG encoding.
 
+use crate::lint::LintReport;
 use ceros_core::{MeshData, PolylineData, Vec3};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use serde::{Deserialize, Serialize};
@@ -11,43 +12,183 @@ use std::str::FromStr;
 /// Canonical studio background color (`#F4F3EF`).
 pub const STUDIO_BG_SRGB: [u8; 3] = [0xF4, 0xF3, 0xEF];
 
+/// Topological & geometric role of a 3D B-Rep edge for AI diagnostic color/weight coding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeRole {
+    /// Sewn crease edge where adjacent outward face normals differ by > ~12° (`2.0px` dark ink).
+    Sharp,
+    /// Sewn smooth G1/G2 tangent transition edge, e.g. fillet rail (`1.2px` steel blue).
+    Tangent,
+    /// Periodic closed-surface parameter seam (`0.9px` muted steel blue in topo mode).
+    Seam,
+    /// Unshared boundary edge of an open shell / hole (`3.5px` electric magenta + end dots).
+    Naked,
+    /// Non-manifold edge (>= 3 faces) or inconsistent adjacent normal orientation (`3.5px` red-orange).
+    NonManifold,
+}
+
+/// 3D B-Rep edge polyline annotated with its canonical edge index (`E0..En`) and semantic [`EdgeRole`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypedEdgePolyline {
+    pub edge_index: usize,
+    pub role: EdgeRole,
+    pub points: Vec<Vec3>,
+}
+
+/// 3D B-Rep face interior sample point, outward normal, and multi-azimuth candidate samples for `[F0..Fn]` selector badges.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaceLabel3D {
+    pub face_index: usize,
+    pub point: Vec3,
+    pub normal: Vec3,
+    #[serde(default)]
+    pub candidates: Vec<(Vec3, Vec3)>,
+}
+
+/// Visual rendering & AI diagnostic style mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderStyle {
+    /// Human presentation 3-point GGX PBR studio render on `#F4F3EF` (classic default).
+    #[default]
+    Studio,
+    /// 2x2 4-in-1 AI Diagnostic Master Sheet (default `1920x1440`):
+    /// `[A] Ortho Rulers & Part IDs` | `[B] Topo Semantic Edges + UV/Wire + Backfaces`
+    /// `[C] NURBS Zebra Curvature`   | `[D] X-Ray Lint + Section + Defect Zoom Crops`
+    Diag,
+    /// Topology, NURBS UV isocurves / triangle mesh, semantic edge colors, & front/backface normal check.
+    Topo,
+    /// High-contrast Rhino `_Zebra` analytical reflection stripe curvature continuity analysis.
+    Zebra,
+    /// Calibrated millimeter border rulers, coordinate grid, `Z=0` datum, RGB triad, & `[P1..Pn]` IDs.
+    Ruler,
+    /// Semi-transparent X-ray + dashed hidden internal edges + `LintReport` markers & 4x defect zoom crops.
+    Xray,
+    /// Mechanical cross-section tomography (`45°/135°` part-colored hatching + red overlap interference).
+    Section,
+    /// Set-of-Mark B-Rep index map stamping visible `[F0..Fn]` face & `[E0..En]` canonical edge tags.
+    Selectors,
+}
+
+impl RenderStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Studio => "STUDIO",
+            Self::Diag => "DIAG 2x2",
+            Self::Topo => "TOPO+UV",
+            Self::Zebra => "ZEBRA",
+            Self::Ruler => "RULER",
+            Self::Xray => "XRAY+LINT",
+            Self::Section => "SECTION",
+            Self::Selectors => "SELECTORS",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "studio" | "shaded" | "pbr" | "default" => Some(Self::Studio),
+            "diag" | "diagnostic" | "debug" | "pack" | "2x2" | "auto_debug" => Some(Self::Diag),
+            "topo" | "topology" | "uv" | "wire" | "wireframe" | "mesh" | "normals" => {
+                Some(Self::Topo)
+            }
+            "zebra" | "stripes" | "curvature" => Some(Self::Zebra),
+            "ruler" | "rulers" | "ortho" | "measure" | "grid" => Some(Self::Ruler),
+            "xray" | "x-ray" | "lint" | "interference" | "ghost" => Some(Self::Xray),
+            "section" | "cut" | "slice" | "hatch" | "tomography" => Some(Self::Section),
+            "selectors" | "selector" | "ids" | "faces" | "edges" | "som" => Some(Self::Selectors),
+            _ => None,
+        }
+    }
+
+    /// Recommended default output dimensions `(width, height)` when caller leaves size unspecified.
+    pub fn default_dimensions(self, view: ViewKind) -> (u32, u32) {
+        match self {
+            Self::Diag => (1920, 1440),
+            _ if view == ViewKind::Quad => (1280, 960),
+            _ => (1024, 768),
+        }
+    }
+}
+
+impl fmt::Display for RenderStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Studio => "studio",
+            Self::Diag => "diag",
+            Self::Topo => "topo",
+            Self::Zebra => "zebra",
+            Self::Ruler => "ruler",
+            Self::Xray => "xray",
+            Self::Section => "section",
+            Self::Selectors => "selectors",
+        })
+    }
+}
+
+impl FromStr for RenderStyle {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!(
+                "unknown render style '{s}'; expected studio, diag, topo, zebra, ruler, xray, section, or selectors"
+            )
+        })
+    }
+}
+
 /// Self-contained renderable & exportable scene item in Rhino's Z-up coordinate frame (`+Z` is up).
 #[derive(Debug, Clone)]
 pub struct RenderItem {
+    pub id: String,
     pub name: String,
     pub color: [u8; 3],
     pub metallic: f32,
     pub roughness: f32,
+    pub closed_solid: bool,
     pub mesh: Option<MeshData>,
     pub curve: Option<PolylineData>,
     pub edge_polylines: Vec<Vec<Vec3>>,
+    pub typed_edges: Vec<TypedEdgePolyline>,
+    pub uv_polylines: Vec<Vec<Vec3>>,
+    pub face_labels: Vec<FaceLabel3D>,
 }
 
 impl Default for RenderItem {
     fn default() -> Self {
         Self {
+            id: String::new(),
             name: String::new(),
             color: [148, 168, 190],
             metallic: 0.12,
             roughness: 0.42,
+            closed_solid: false,
             mesh: None,
             curve: None,
             edge_polylines: Vec::new(),
+            typed_edges: Vec::new(),
+            uv_polylines: Vec::new(),
+            face_labels: Vec::new(),
         }
     }
 }
 
 impl RenderItem {
     pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            id: name.clone(),
+            name,
             ..Self::default()
         }
     }
 
     pub fn from_mesh(name: impl Into<String>, mesh: MeshData, color: [u8; 3]) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            id: name.clone(),
+            name,
             color,
             mesh: Some(mesh),
             ..Self::default()
@@ -55,12 +196,19 @@ impl RenderItem {
     }
 
     pub fn from_curve(name: impl Into<String>, curve: PolylineData, color: [u8; 3]) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            id: name.clone(),
+            name,
             color,
             curve: Some(curve),
             ..Self::default()
         }
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
     }
 
     pub fn with_color(mut self, color: [u8; 3]) -> Self {
@@ -76,6 +224,20 @@ impl RenderItem {
 
     pub fn with_edges(mut self, edge_polylines: Vec<Vec<Vec3>>) -> Self {
         self.edge_polylines = edge_polylines;
+        self
+    }
+
+    pub fn with_diagnostics(
+        mut self,
+        closed_solid: bool,
+        typed_edges: Vec<TypedEdgePolyline>,
+        uv_polylines: Vec<Vec<Vec3>>,
+        face_labels: Vec<FaceLabel3D>,
+    ) -> Self {
+        self.closed_solid = closed_solid;
+        self.typed_edges = typed_edges;
+        self.uv_polylines = uv_polylines;
+        self.face_labels = face_labels;
         self
     }
 }
@@ -150,12 +312,14 @@ impl FromStr for ViewKind {
     }
 }
 
-/// Configuration for the studio PNG renderer.
+/// Configuration for the studio & AI diagnostic PNG renderer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderOptions {
     pub width: u32,
     pub height: u32,
     pub view: ViewKind,
+    #[serde(default)]
+    pub style: RenderStyle,
     pub background: [u8; 3],
     /// Per-side viewport margin fraction (default `0.14` = 14% padding).
     pub padding: f64,
@@ -176,6 +340,7 @@ impl Default for RenderOptions {
             width: 1024,
             height: 768,
             view: ViewKind::Quad,
+            style: RenderStyle::Studio,
             background: STUDIO_BG_SRGB,
             padding: 0.14,
             azimuth_deg: 35.0,
@@ -199,8 +364,39 @@ pub fn render_png(items: &[RenderItem], view: ViewKind, width: u32, height: u32)
     render_scene_png(items, &options)
 }
 
-/// Render `items` into a 2x2 supersampled studio PNG byte vector.
+/// Render `items` with an explicit [`RenderStyle`] and optional [`LintReport`] overlay.
+pub fn render_styled_png(
+    items: &[RenderItem],
+    view: ViewKind,
+    style: RenderStyle,
+    width: u32,
+    height: u32,
+    lint: Option<&LintReport>,
+) -> Vec<u8> {
+    let options = RenderOptions {
+        width,
+        height,
+        view,
+        style,
+        ..RenderOptions::default()
+    };
+    render_scene_png_with_lint(items, &options, lint)
+}
+
+/// Render `items` into a 2x2 supersampled PNG byte vector (dispatching on `options.style`).
 pub fn render_scene_png(items: &[RenderItem], options: &RenderOptions) -> Vec<u8> {
+    render_scene_png_with_lint(items, options, None)
+}
+
+/// Render `items` into a 2x2 supersampled PNG byte vector with optional [`LintReport`] markers.
+pub fn render_scene_png_with_lint(
+    items: &[RenderItem],
+    options: &RenderOptions,
+    lint: Option<&LintReport>,
+) -> Vec<u8> {
+    if options.style != RenderStyle::Studio {
+        return crate::diag_render::render_diagnostic_png(items, options, lint);
+    }
     let out_w = options.width.max(16) as usize;
     let out_h = options.height.max(16) as usize;
     let ss_w = out_w * 2;
@@ -860,16 +1056,16 @@ impl Camera {
 // Internal SSAA G-Buffer & Rasterization Pipeline
 // ============================================================================
 
-struct GBuffer {
-    w: usize,
-    color: Vec<[u8; 3]>,
-    depth: Vec<f32>,
-    normal: Vec<[f32; 3]>,
-    obj_id: Vec<u32>,
+pub(crate) struct GBuffer {
+    pub(crate) w: usize,
+    pub(crate) color: Vec<[u8; 3]>,
+    pub(crate) depth: Vec<f32>,
+    pub(crate) normal: Vec<[f32; 3]>,
+    pub(crate) obj_id: Vec<u32>,
 }
 
 impl GBuffer {
-    fn new(w: usize, h: usize, bg: [u8; 3]) -> Self {
+    pub(crate) fn new(w: usize, h: usize, bg: [u8; 3]) -> Self {
         let n = w * h;
         Self {
             w,
@@ -882,13 +1078,13 @@ impl GBuffer {
 }
 
 #[derive(Clone, Copy)]
-struct ClipVertex {
-    cam: [f64; 3],
-    norm_cam: [f32; 3],
-    norm_world: [f32; 3],
+pub(crate) struct ClipVertex {
+    pub(crate) cam: [f64; 3],
+    pub(crate) norm_cam: [f32; 3],
+    pub(crate) norm_world: [f32; 3],
 }
 
-fn clip_triangle_near(verts: [ClipVertex; 3], z_near: f64) -> ([ClipVertex; 4], usize) {
+pub(crate) fn clip_triangle_near(verts: [ClipVertex; 3], z_near: f64) -> ([ClipVertex; 4], usize) {
     let mut out = [verts[0]; 4];
     let mut count = 0usize;
 
@@ -1229,17 +1425,17 @@ fn rasterize_triangle(
 }
 
 #[inline]
-fn edge_fn(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+pub(crate) fn edge_fn(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])
 }
 
 #[inline]
-fn dot_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dot_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
-fn normalize_f32(v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn normalize_f32(v: [f32; 3]) -> [f32; 3] {
     let l = dot_f32(v, v).sqrt();
     if l < 1e-8 {
         [0.0, 0.0, 1.0]
@@ -1755,7 +1951,7 @@ fn high_contrast_curve_color(item_color: [u8; 3], bg: [u8; 3]) -> [u8; 3] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_3d_segment_aa(
+pub(crate) fn draw_3d_segment_aa(
     p0: Vec3,
     p1: Vec3,
     cam: &Camera,
@@ -1859,7 +2055,7 @@ fn draw_3d_segment_aa(
 // 2x2 SSAA Downsample & Embedded 5x7 ASCII Bitmap Font HUD
 // ============================================================================
 
-fn downsample_2x2(
+pub(crate) fn downsample_2x2(
     ss: &[[u8; 3]],
     ss_w: usize,
     _ss_h: usize,
@@ -1888,7 +2084,7 @@ fn downsample_2x2(
 }
 
 #[inline]
-fn set_rgb(rgb: &mut [u8], w: usize, h: usize, x: usize, y: usize, col: [u8; 3]) {
+pub(crate) fn set_rgb(rgb: &mut [u8], w: usize, h: usize, x: usize, y: usize, col: [u8; 3]) {
     if x < w && y < h {
         let idx = (y * w + x) * 3;
         rgb[idx] = col[0];
@@ -1898,7 +2094,7 @@ fn set_rgb(rgb: &mut [u8], w: usize, h: usize, x: usize, y: usize, col: [u8; 3])
 }
 
 #[inline]
-fn blend_rgb(rgb: &mut [u8], w: usize, h: usize, x: usize, y: usize, col: [u8; 3], alpha: f32) {
+pub(crate) fn blend_rgb(rgb: &mut [u8], w: usize, h: usize, x: usize, y: usize, col: [u8; 3], alpha: f32) {
     if x < w && y < h {
         let idx = (y * w + x) * 3;
         let inv = 1.0 - alpha;
@@ -1972,8 +2168,8 @@ fn stamp_hud_label(
     }
 }
 
-/// Embedded 5x7 ASCII pixel bitmap font (`A-Z`, `a-z`, `0-9`, `.`, `-`, `x`, `:`, `/`, `(`, `)`, space).
-fn glyph_5x7(ch: char) -> [u8; 7] {
+/// Embedded 5x7 ASCII pixel bitmap font (`A-Z`, `a-z`, `0-9`, punctuation & brackets).
+pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
@@ -2049,6 +2245,17 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
         ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
+        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        '*' => [0b00000, 0b00100, 0b10101, 0b01110, 0b10101, 0b00100, 0b00000],
+        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
         ' ' => [0b00000; 7],
         _ => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100],
     }

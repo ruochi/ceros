@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use ceros_brep::{StepUnit, ViewKind};
+use ceros_brep::{RenderStyle, StepUnit, ViewKind};
 use ceros_lang::Session;
 use serde_json::{json, Value};
 
@@ -276,8 +276,14 @@ impl McpServer {
         let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
         let run_lint = args.get("lint").and_then(Value::as_bool).unwrap_or(false);
         let views = parse_string_array(args.get("views")).unwrap_or_default();
-        let width = clamp_dim(args.get("width"), 960, 64, 2048);
-        let height = clamp_dim(args.get("height"), 720, 64, 2048);
+        let default_style = args
+            .get("style")
+            .and_then(Value::as_str)
+            .and_then(RenderStyle::parse)
+            .unwrap_or(RenderStyle::Studio);
+        let size_explicit = args.get("width").is_some() || args.get("height").is_some();
+        let width = clamp_dim(args.get("width"), 960, 64, 4096);
+        let height = clamp_dim(args.get("height"), 720, 64, 4096);
         let unit = match parse_step_unit(args.get("unit")) {
             Ok(u) => u,
             Err(msg) => return tool_error(msg),
@@ -297,13 +303,19 @@ impl McpServer {
                 }
                 if let Some(out_raw) = args.get("out").and_then(Value::as_str) {
                     let path = resolve_output_path(out_raw);
+                    let (ew, eh) = if size_explicit {
+                        (width, height)
+                    } else {
+                        default_style.default_dimensions(ViewKind::Quad)
+                    };
                     let req = ExportRequest {
                         path: &path,
                         format_override: None,
                         unit,
                         view: ViewKind::Quad,
-                        width,
-                        height,
+                        style: default_style,
+                        width: ew,
+                        height: eh,
                         title: None,
                         ids: None,
                     };
@@ -326,27 +338,36 @@ impl McpServer {
 
         if run.ok && !views.is_empty() {
             for v_name in &views {
-                match ViewKind::parse(v_name) {
-                    Some(vk) => match self.session.doc.render_png(vk, width, height, None) {
-                        Ok(png) => {
-                            content.push(json!({
+                match parse_view_and_style(v_name, default_style) {
+                    Some((vk, st)) => {
+                        let (rw, rh) = if size_explicit {
+                            (width, height)
+                        } else if st == RenderStyle::Diag {
+                            (1920, 1440)
+                        } else {
+                            (width, height)
+                        };
+                        match self.session.doc.render_png_styled(vk, st, rw, rh, None) {
+                            Ok(png) => {
+                                content.push(json!({
+                                    "type": "text",
+                                    "text": format!("view: {} [{}]", vk.label(), st.label())
+                                }));
+                                content.push(json!({
+                                    "type": "image",
+                                    "data": BASE64_STD.encode(&png),
+                                    "mimeType": "image/png"
+                                }));
+                            }
+                            Err(e) => content.push(json!({
                                 "type": "text",
-                                "text": format!("view: {}", vk.label())
-                            }));
-                            content.push(json!({
-                                "type": "image",
-                                "data": BASE64_STD.encode(&png),
-                                "mimeType": "image/png"
-                            }));
+                                "text": format!("render error ({v_name}): {e}")
+                            })),
                         }
-                        Err(e) => content.push(json!({
-                            "type": "text",
-                            "text": format!("render error ({v_name}): {e}")
-                        })),
-                    },
+                    }
                     None => content.push(json!({
                         "type": "text",
-                        "text": format!("unknown view \"{v_name}\" (expected quad, perspective, top, front, right, iso)")
+                        "text": format!("unknown view/style \"{v_name}\" (expected diag, quad, perspective, top, front, right, iso, zebra, topo, ruler, xray, section, selectors, or style:view)")
                     })),
                 }
             }
@@ -359,28 +380,52 @@ impl McpServer {
     }
 
     fn tool_render_views(&self, args: &Value) -> Value {
-        let views = parse_string_array(args.get("views"))
-            .unwrap_or_else(|| vec!["quad".to_string()]);
+        let default_style = match args.get("style").and_then(Value::as_str) {
+            Some(s) => match RenderStyle::parse(s) {
+                Some(st) => st,
+                None => {
+                    return tool_error(format!(
+                        "Unknown style \"{s}\". Supported styles: studio, diag, topo, zebra, ruler, xray, section, selectors."
+                    ))
+                }
+            },
+            None => RenderStyle::Studio,
+        };
+        let views = parse_string_array(args.get("views")).unwrap_or_else(|| {
+            if default_style == RenderStyle::Diag {
+                vec!["diag".to_string()]
+            } else {
+                vec!["quad".to_string()]
+            }
+        });
         let ids = parse_string_array(args.get("ids"));
-        let width = clamp_dim(args.get("width"), 960, 64, 2048);
-        let height = clamp_dim(args.get("height"), 720, 64, 2048);
+        let size_explicit = args.get("width").is_some() || args.get("height").is_some();
+        let width = clamp_dim(args.get("width"), 960, 64, 4096);
+        let height = clamp_dim(args.get("height"), 720, 64, 4096);
 
         let mut content = Vec::new();
         for v_name in &views {
-            let Some(vk) = ViewKind::parse(v_name) else {
+            let Some((vk, st)) = parse_view_and_style(v_name, default_style) else {
                 return tool_error(format!(
-                    "Unknown view \"{v_name}\". Supported views: quad, perspective, top, front, right, iso."
+                    "Unknown view/style \"{v_name}\". Supported: diag, quad, perspective, top, front, right, iso, zebra, topo, ruler, xray, section, selectors, or style:view."
                 ));
+            };
+            let (rw, rh) = if size_explicit {
+                (width, height)
+            } else if st == RenderStyle::Diag {
+                (1920, 1440)
+            } else {
+                (width, height)
             };
             match self
                 .session
                 .doc
-                .render_png(vk, width, height, ids.as_deref())
+                .render_png_styled(vk, st, rw, rh, ids.as_deref())
             {
                 Ok(png) => {
                     content.push(json!({
                         "type": "text",
-                        "text": vk.label()
+                        "text": format!("{} [{}]", vk.label(), st.label())
                     }));
                     content.push(json!({
                         "type": "image",
@@ -404,6 +449,7 @@ impl McpServer {
                 format_override: Some("svg"),
                 unit: StepUnit::Mm,
                 view: ViewKind::Quad,
+                style: RenderStyle::Studio,
                 width: 1200,
                 height: 900,
                 title,
@@ -438,13 +484,20 @@ impl McpServer {
             Err(msg) => return tool_error(msg),
         };
         let path = resolve_output_path(raw_path);
+        let export_style = args
+            .get("style")
+            .and_then(Value::as_str)
+            .and_then(RenderStyle::parse)
+            .unwrap_or(RenderStyle::Studio);
+        let (ew, eh) = export_style.default_dimensions(ViewKind::Quad);
         let req = ExportRequest {
             path: &path,
             format_override,
             unit,
             view: ViewKind::Quad,
-            width: 1024,
-            height: 768,
+            style: export_style,
+            width: ew,
+            height: eh,
             title: args.get("title").and_then(Value::as_str),
             ids: ids.as_deref(),
         };
@@ -600,6 +653,30 @@ fn clamp_dim(v: Option<&Value>, default: u32, min: u32, max: u32) -> u32 {
         .unwrap_or(default)
 }
 
+fn parse_view_and_style(token: &str, default_style: RenderStyle) -> Option<(ViewKind, RenderStyle)> {
+    let trimmed = token.trim();
+    if let Some((lhs, rhs)) = trimmed.split_once(':') {
+        if let (Some(st), Some(vk)) = (RenderStyle::parse(lhs), ViewKind::parse(rhs)) {
+            return Some((vk, st));
+        }
+        if let (Some(vk), Some(st)) = (ViewKind::parse(lhs), RenderStyle::parse(rhs)) {
+            return Some((vk, st));
+        }
+        return None;
+    }
+    if let Some(vk) = ViewKind::parse(trimmed) {
+        return Some((vk, default_style));
+    }
+    if let Some(st) = RenderStyle::parse(trimmed) {
+        let vk = match st {
+            RenderStyle::Ruler | RenderStyle::Section => ViewKind::Quad,
+            _ => ViewKind::Perspective,
+        };
+        return Some((vk, st));
+    }
+    None
+}
+
 fn parse_step_unit(v: Option<&Value>) -> Result<StepUnit, String> {
     let Some(s) = v.and_then(Value::as_str) else {
         return Ok(StepUnit::Mm);
@@ -621,11 +698,16 @@ fn tool_definitions() -> Value {
                     "lint": { "type": "boolean", "description": "Include manifold & pairwise assembly contact-graph lint report." },
                     "views": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["quad", "perspective", "top", "front", "right", "iso"] },
-                        "description": "Optional Studio PNG views to render and return inline as base64 images."
+                        "items": { "type": "string" },
+                        "description": "Views or AI diagnostic sheets to render inline: \"diag\" (1920x1440 2x2 4-in-1 AI diagnostic sheet), \"quad\", \"perspective\", \"top\", \"front\", \"right\", \"iso\", \"zebra\", \"topo\", \"ruler\", \"xray\", \"section\", \"selectors\", or \"style:view\" (e.g. \"zebra:iso\", \"selectors:perspective\")."
                     },
-                    "width": { "type": "integer", "minimum": 64, "maximum": 2048, "description": "Render width in px (default 960)." },
-                    "height": { "type": "integer", "minimum": 64, "maximum": 2048, "description": "Render height in px (default 720)." },
+                    "style": {
+                        "type": "string",
+                        "enum": ["studio", "diag", "topo", "zebra", "ruler", "xray", "section", "selectors"],
+                        "description": "Render style for views/PNG export (default \"studio\"; use \"diag\" for 2x2 AI diagnostic master sheet)."
+                    },
+                    "width": { "type": "integer", "minimum": 64, "maximum": 4096, "description": "Render width in px (default 1920 for diag, 960 otherwise)." },
+                    "height": { "type": "integer", "minimum": 64, "maximum": 4096, "description": "Render height in px (default 1440 for diag, 720 otherwise)." },
                     "out": { "type": "string", "description": "Optional output file path (.step, .3dm, .3mf, .glb, .stl, .obj, .svg, .png, .brep.json)." },
                     "unit": { "type": "string", "enum": ["mm", "cm", "m", "inch"], "description": "Length unit for STEP/3DM/3MF/GLB export (default mm)." }
                 },
@@ -671,19 +753,24 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "render_views",
-            "title": "Render zero-GPU Studio PNG views",
-            "description": "Render 2x supersampled Studio shaded PNG views (`quad` 4-up contact sheet, `perspective`, `top`, `front`, `right`, `iso`) with silhouette & B-Rep edges.",
+            "title": "Render zero-GPU Studio & AI Diagnostic PNG views",
+            "description": "Render 2x supersampled PNG views in human `studio` mode or AI diagnostic modes: `diag` (1920x1440 2x2 4-in-1 sheet: Ortho Rulers + Topo/UV/Normals + NURBS Zebra + X-Ray Lint/Zoom), `zebra` (Rhino _Zebra curvature stripes), `topo` (UV mesh + naked/tangent/sharp edges + red backfaces), `ruler` (mm rulers + part IDs), `xray` (internal dashed edges + lint markers & 4x defect zoom), `section` (45°/135° cross-section hatching), or `selectors` ([F0..Fn] & [E0..En] B-Rep index tags).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "views": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["quad", "perspective", "top", "front", "right", "iso"] },
-                        "description": "Views to render (default [\"quad\"])."
+                        "items": { "type": "string" },
+                        "description": "Views or diagnostic modes (e.g. [\"diag\"], [\"quad\"], [\"zebra\"], [\"selectors:iso\"])."
+                    },
+                    "style": {
+                        "type": "string",
+                        "enum": ["studio", "diag", "topo", "zebra", "ruler", "xray", "section", "selectors"],
+                        "description": "Default style applied to camera views (default \"studio\")."
                     },
                     "ids": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of object IDs/names." },
-                    "width": { "type": "integer", "minimum": 64, "maximum": 2048 },
-                    "height": { "type": "integer", "minimum": 64, "maximum": 2048 }
+                    "width": { "type": "integer", "minimum": 64, "maximum": 4096 },
+                    "height": { "type": "integer", "minimum": 64, "maximum": 4096 }
                 }
             }
         },

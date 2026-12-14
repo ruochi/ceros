@@ -5,8 +5,9 @@ use ceros_brep::{
     brep_topology, draw_blueprint_svg, draw_blueprint_svg_with_options, export_3dm, export_3mf,
     export_glb, export_obj, export_step, export_stl, face_region, import_3dm, import_obj,
     import_step, import_stl, is_closed_solid, lint_objects, object_distance, outward_signs,
-    render_png, render_scene_png, BlueprintOptions, ExportStepOptions, ImportReport, LintReport,
-    ModelObject, NurbsCurve, NurbsSurface, RenderItem, RenderOptions, StepUnit, ViewKind,
+    render_png, render_scene_png, render_scene_png_with_lint, render_styled_png, BlueprintOptions,
+    ExportStepOptions, ImportReport, LintReport, ModelObject, NurbsCurve, NurbsSurface, RenderItem,
+    RenderOptions, RenderStyle, StepUnit, ViewKind,
 };
 use ceros_core::errors::{fail, fail_hint, NurbsResult};
 use ceros_core::knots::rhino_knots;
@@ -482,14 +483,47 @@ impl Document {
         Ok(render_png(&items, view, width, height))
     }
 
-    /// Render a studio shaded PNG with full [`RenderOptions`].
+    /// Render a studio or AI diagnostic PNG (`Studio`, `Diag`, `Topo`, `Zebra`, `Ruler`, `Xray`, `Section`, `Selectors`).
+    /// Automatically attaches a live [`LintReport`] overlay for `Diag` and `Xray` styles.
+    pub fn render_png_styled(
+        &self,
+        view: ViewKind,
+        style: RenderStyle,
+        width: u32,
+        height: u32,
+        ids: Option<&[String]>,
+    ) -> NurbsResult<Vec<u8>> {
+        let items = self.render_items(ids)?;
+        let lint = if matches!(style, RenderStyle::Diag | RenderStyle::Xray) {
+            let objs = self.resolve_objects(ids)?;
+            Some(lint_objects(&objs, self.tolerance))
+        } else {
+            None
+        };
+        Ok(render_styled_png(
+            &items,
+            view,
+            style,
+            width,
+            height,
+            lint.as_ref(),
+        ))
+    }
+
+    /// Render a PNG with full [`RenderOptions`] (attaching live [`LintReport`] when `opts.style` is `Diag` or `Xray`).
     pub fn render_scene_png(
         &self,
         opts: &RenderOptions,
         ids: Option<&[String]>,
     ) -> NurbsResult<Vec<u8>> {
         let items = self.render_items(ids)?;
-        Ok(render_scene_png(&items, opts))
+        if matches!(opts.style, RenderStyle::Diag | RenderStyle::Xray) {
+            let objs = self.resolve_objects(ids)?;
+            let lint = lint_objects(&objs, self.tolerance);
+            Ok(render_scene_png_with_lint(&items, opts, Some(&lint)))
+        } else {
+            Ok(render_scene_png(&items, opts))
+        }
     }
 
     /// Generate a 4-view hidden-line engineering blueprint `.svg`.

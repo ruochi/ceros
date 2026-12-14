@@ -185,8 +185,19 @@
             <div id="three-fallback-note" class="fallback-note" hidden></div>
           </div>
 
-          <!-- Mode 2: Zero-GPU 2x SSAA Studio PNG -->
+          <!-- Mode 2: Zero-GPU 2x SSAA Studio & AI Diagnostic PNG -->
           <div id="panel-png" class="stage-panel" role="tabpanel" hidden>
+            <div class="subtoolbar">
+              <span class="subtoolbar-label">STYLE</span>
+              <button class="subpill active" data-png-style="studio" type="button">Studio PBR</button>
+              <button class="subpill" data-png-style="diag" type="button">2x2 AI Diag</button>
+              <button class="subpill" data-png-style="zebra" type="button">Zebra (_Zebra)</button>
+              <button class="subpill" data-png-style="topo" type="button">Topo + UV</button>
+              <button class="subpill" data-png-style="ruler" type="button">Rulers (mm)</button>
+              <button class="subpill" data-png-style="xray" type="button">X-Ray + Lint</button>
+              <button class="subpill" data-png-style="section" type="button">Section Hatch</button>
+              <button class="subpill" data-png-style="selectors" type="button">F/E Selectors</button>
+            </div>
             <div class="subtoolbar">
               <span class="subtoolbar-label">CAMERA</span>
               <button class="subpill active" data-png-view="quad" type="button">Quad (4-View)</button>
@@ -197,7 +208,7 @@
               <button class="subpill" data-png-view="right" type="button">Right</button>
             </div>
             <div class="image-canvas-wrap">
-              <img id="studio-png-img" class="studio-png-img" alt="Ceros zero-GPU 2x SSAA Studio Render" />
+              <img id="studio-png-img" class="studio-png-img" alt="Ceros zero-GPU 2x SSAA Studio & Diagnostic Render" />
             </div>
           </div>
 

@@ -391,10 +391,11 @@ export class CerosSession {
    * @param {string[]} [ids]
    * @returns {Uint8Array}
    */
-  renderPng(view = "quad", width = 1024, height = 768, ids) {
+  renderPng(view = "quad", width = 1024, height = 768, ids, style = "studio") {
     return this.#callBytes({
       op: "render_png",
       view,
+      style,
       width,
       height,
       ...(ids ? { ids } : {}),
@@ -433,6 +434,7 @@ export class CerosSession {
       ...(opts.path ? { path: String(opts.path) } : {}),
       ...(opts.unit ? { unit: String(opts.unit) } : {}),
       ...(opts.view ? { view: String(opts.view) } : {}),
+      ...(opts.style ? { style: String(opts.style) } : {}),
       ...(opts.width != null ? { width: Number(opts.width) } : {}),
       ...(opts.height != null ? { height: Number(opts.height) } : {}),
       ...(opts.title ? { title: String(opts.title) } : {}),
@@ -454,6 +456,7 @@ export class CerosSession {
       ...(opts.path ? { path: String(opts.path) } : {}),
       ...(opts.unit ? { unit: String(opts.unit) } : {}),
       ...(opts.view ? { view: String(opts.view) } : {}),
+      ...(opts.style ? { style: String(opts.style) } : {}),
       ...(opts.width != null ? { width: Number(opts.width) } : {}),
       ...(opts.height != null ? { height: Number(opts.height) } : {}),
       ...(opts.title ? { title: String(opts.title) } : {}),

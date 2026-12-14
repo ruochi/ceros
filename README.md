@@ -1,18 +1,20 @@
 # Ceros
 
-**A ~2.2 MB native / ~750 KB gzipped WASM pure-Rust rational NURBS & Trimmed B-Rep CAD engine built for AI agents — CLI, Universal WebAssembly, Browser CAD Studio, and stdio MCP server.**
+**A ~2.5 MB native / ~800 KB gzipped WASM pure-Rust parametric mechanical B-Rep & rational NURBS CAD engine built for AI agents — CLI, Universal WebAssembly, Browser CAD Studio, and stdio MCP server.**
 
 [**Live WebAssembly CAD Playground →**](https://ruochi.github.io/ceros/) · [**Releases (macOS / Linux / Windows / WASM)**](https://github.com/ruochi/ceros/releases) · [**Agent Skill (`SKILL.md`)**](SKILL.md) · [**`rhinoscriptsyntax` Compatibility (`docs/RHINO_DIFF.md`)**](docs/RHINO_DIFF.md) · [**Roadmap (`ROADMAP.md`)**](ROADMAP.md)
 
-Ceros brings true double-precision **rational NURBS curves, `G2` freeform surfaces, trimmed B-Rep booleans, multi-face solid shelling (`rs.Shell`), semantic rolling-ball fillets & chamfers (`rs.FilletEdges`, `rs.ChamferEdges`), two-rail sweeps (`rs.AddSweep2`), watertight ISO-metric helical threads (`rs.AddThread`), Gauss-integrated mass properties, deterministic assembly contact linting, bidirectional `.step` / `.3dm` / `.stl` / `.obj` CAD I/O, and `.3mf` / `.glb` / 4-view `.svg` / Studio `.png` export** into a single self-contained pure-Rust binary—speaking Rhino's **`rhinoscriptsyntax` (`rs.*`)** natively in **both Python and JavaScript** with zero C/C++ dependencies and zero GPU required.
+Ceros combines **SolidWorks-grade mechanical engineering features** (`rs.AddHole` / `rs.AddCounterboreHole` / `rs.AddCountersinkHole` / `rs.AddHexNutHole` ISO `M1.6–M20` fastener wizard, `rs.AddSlot` adjustment slots, `rs.AddPocket` & `rs.AddBoss`, `rs.AddRib` structural gussets, `rs.PolarPattern` / `rs.GridPattern`, DFM `min_wall` thickness linting) with **true double-precision rational NURBS curves, `G2` freeform surfaces, trimmed B-Rep booleans, multi-face solid shelling (`rs.Shell`), semantic rolling-ball fillets & chamfers (`rs.FilletEdges`, `rs.ChamferEdges`), watertight helical threads (`rs.AddThread`), a Multi-Channel `2×2` AI Visual Diagnostic Renderer (`ceros debug`, `--style diag|zebra|topo|section|selectors|xray|ruler`), and bidirectional `.step` / `.3dm` / `.stl` / `.obj` + `.3mf` / `.glb` / 4-view `.svg` export** in a single self-contained pure-Rust binary—speaking **`rhinoscriptsyntax` (`rs.*`)** natively in **both Python and JavaScript** with zero C/C++ dependencies and zero GPU required.
 
-| Capability | Desktop Rhino / OpenCASCADE (`pythonocc`) | Polyhedral Mesh CSG (`bpy` / Mesh DSLs) | **Ceros (`v0.2.0`)** |
+| Capability | Desktop CAD / OpenCASCADE (`pythonocc` / `build123d`) | Polyhedral Mesh CSG (`bpy` / Mesh DSLs) | **Ceros (`v0.3.0`)** |
 | :--- | :--- | :--- | :--- |
 | **Geometry Kernel** | Exact rational NURBS & Trimmed B-Rep | Faceted polygon / triangle meshes | **Exact rational NURBS & Trimmed B-Rep (`f64` + `TriBvh`)** |
+| **Mechanical & Surfacing Ops** | Parametric features + freeform surfacing | Mesh booleans & bevels only | **ISO `M1.6–M20` Hole Wizard, Slots, Pockets, Bosses, Gusset Ribs, Patterns + `G2` NURBS Loft/Sweep2/Fillet/Shell** |
+| **AI Visual Self-Diagnosis** | Plain shaded screenshot (no topology cues) | Plain shaded mesh preview | **`2×2` AI Diagnostic Sheet (mm Rulers, Naked/Backface/UV Topo, `_Zebra`, Hatched Section Collisions, `4×` Defect Zoom, `F0..E0` Badges)** |
 | **CAD Import & Export** | `.step`, `.3dm`, `.iges`, meshes | Mesh `.glb` / `.stl` / `.obj` (faceted `.step`) | **Bidirectional `.step` (AP214), `.3dm` (openNURBS), `.stl`, `.obj` + `.3mf`, `.glb`, `.svg`, `.png`** |
-| **Agent Scripting Language** | `rhinoscriptsyntax` / verbose C++ wrappers | Verbose `bpy` or custom bespoke DSL | **Zero-shot `rhinoscriptsyntax` (`rs.*`) in Python & JS (~110 fns)** |
-| **Install / Binary Footprint** | ~180 MB (`OCCT`) – 4+ GB (`Rhino`) | ~1.8 MB (custom Rust) – 950 MB (`Blender`) | **~2.2 MB native binary · ~750 KB gzipped `.wasm` (`npx`)** |
-| **Runtime & GPU Dependency** | Python / C++ / Desktop license | Headless CPU or OpenGL | **Zero runtime deps · Zero GPU (2× SSAA CPU Studio + Browser Studio)** |
+| **Agent Scripting Language** | `rhinoscriptsyntax` / verbose C++ or COM APIs | Verbose `bpy` or custom bespoke DSL | **Zero-shot `rhinoscriptsyntax` (`rs.*`) in Python & JS (~130 fns)** |
+| **Install / Binary Footprint** | ~500 MB (`OCCT`) – 15+ GB (`SolidWorks`/`Rhino`) | ~1.8 MB (custom Rust) – 950 MB (`Blender`) | **~2.5 MB native binary · ~800 KB gzipped `.wasm` (`npx`)** |
+| **Runtime & GPU Dependency** | Python / C++ / Windows COM / Desktop license | Headless CPU or OpenGL | **Zero runtime deps · Zero GPU (2× SSAA CPU Studio + Browser Studio)** |
 | **License** | Commercial / LGPL | GPL-3.0 | **MIT** |
 
 ---
@@ -24,14 +26,29 @@ Ceros brings true double-precision **rational NURBS curves, `G2` freeform surfac
 | ![Machined Flange](docs/assets/flange_quad.png) | ![Mug Assembly](docs/assets/mug_quad.png) | ![Ceramic Vase](docs/assets/vase_quad.png) |
 | B-Rep booleans + semantic `rs.filletEdges(body, "top_rim", 1.8)` | Pipe handle union + `rs.PlaceOn` + `CONTACT` lint | Cubic NURBS revolve + `rs.OffsetSurface(..., create_solid=True)` |
 
-| Shelled & Chamfered Enclosure ([`examples/enclosure_shell.py`](examples/enclosure_shell.py)) | ISO Metric M12 Threaded Stud ([`examples/threaded_stud.py`](examples/threaded_stud.py)) |
-| :---: | :---: |
-| ![Shelled Enclosure](docs/assets/enclosure_quad.png) | ![ISO Metric Threaded Stud](docs/assets/threaded_stud_quad.png) |
-| `rs.ChamferEdges(box, "vertical", 3.5)` + `rs.Shell(box, "top", 2.5)` | Watertight closed solid `rs.AddThread([0, 0, 7], 6.0, 1.75, 16.0)` + `CONTACT` hex base |
+| Shelled & Chamfered Enclosure ([`examples/enclosure_shell.py`](examples/enclosure_shell.py)) | ISO Metric M12 Threaded Stud ([`examples/threaded_stud.py`](examples/threaded_stud.py)) | NEMA-17 Motor Bracket & 608 Bearing Hub ([`examples/nema17_motor_bracket.py`](examples/nema17_motor_bracket.py)) |
+| :---: | :---: | :---: |
+| ![Shelled Enclosure](docs/assets/enclosure_quad.png) | ![ISO Metric Threaded Stud](docs/assets/threaded_stud_quad.png) | ![NEMA-17 Motor Bracket](docs/assets/nema17_quad.png) |
+| `rs.ChamferEdges(box, "vertical", 3.5)` + `rs.Shell(box, "top", 2.5)` | Watertight `rs.AddThread([0, 0, 7], 6.0, 1.75, 16.0)` + `CONTACT` hex base | `AddRib` gussets + `M3` counterbore/countersink + `M4` `AddSlot` + `M3` `AddHexNutHole` + `608` `AddPocket` |
+
+| `2×2` AI Visual Diagnostic Sheet (`ceros debug` / `--style diag`) | NURBS `_Zebra` Reflection Stripes (`--style zebra`) | Set-of-Mark `F0..Fn` / `E0..En` Map (`--style selectors`) |
+| :---: | :---: | :---: |
+| ![2x2 AI Diagnostic Master Sheet](docs/assets/nema17_diag_2x2.png) | ![NURBS Zebra Stripes](docs/assets/impeller_zebra.png) | ![B-Rep Face & Edge Selectors](docs/assets/flange_selectors.png) |
+| Ortho mm rulers + trimmed UV/naked edges + `_Zebra` + X-Ray/Lint | Analytical NURBS $G^0/G^1/G^2$ curvature continuity on 10-part impeller | Direct visual index tags for `FilletEdges`, `Shell`, `AddHole`, `AddPocket` |
 
 ---
 
-## What's New in `v0.2.0`
+## What's New in `v0.3.0`
+
+- **SolidWorks-Grade Mechanical Engineering Feature Layer (`ceros-brep::mech` + Unified `rs.*` Superset)**:
+  - **ISO Metric Fastener & Hole Wizard (`M1.6`–`M20`)**: `rs.AddHole`, `rs.AddCounterboreHole` (ISO 4762 socket-head), `rs.AddCountersinkHole` (ISO 10642 `90°` flat-head), `rs.AddTappedHole` (ISO 261 pilot drill or helical internal tap), `rs.AddHexNutHole` (ISO 4032 captive hex-nut trap), and `rs.FastenerSpec("M4")`, with automatic local surface touch-down on stepped parts and guaranteed `through_all` penetration.
+  - **Slots, Pockets, Bosses, Gusset Ribs & Patterns**: `rs.AddSlot` (stadium belt/rail adjustment slots accepting `"M4"` clearance or mm), `rs.AddPocket` & `rs.AddBoss` (circular bearing seats, rounded-rect pads, or custom closed curves with thickness-safe root embedding), `rs.AddRib` (triangular structural gusset ribs welded cleanly into L-junctions), `rs.AddRoundedRect` / `rs.AddSlotCurve` / `rs.AddPolygon` / `rs.ExtrudeSolid`, and `rs.PolarPattern` / `rs.LinearPattern` / `rs.GridPattern` (with one-step `union_to` / `subtract_from` and JS trailing `{ key: value }` options objects).
+  - **DFM Minimum Wall-Thickness Audit**: `ceros lint` raycasts inward opposing-wall thickness (`min_wall` in mm) across closed solids and warns on fragile `< 0.60 mm` walls risky for CNC or FDM 3D printing.
+- **Multi-Channel AI Visual Diagnostic Renderer (`ceros debug`, `--style`, MCP `views: ["diag"]`)**:
+  - **Default `1920×1440` `2×2` AI Diagnostic Master Sheet (`--style diag`)**: Combines `[A]` calibrated orthographic millimeter rulers, `Z=0` datum & `[P1..Pn]` part badges; `[B]` trimmed NURBS `(u, v)` isocurves, magenta naked-edge loops (`#FF00AA`), blue $G^1/G^2$ tangent fillet rails, and red hazard-striped flipped backfaces; `[C]` analytical Rhino `_Zebra` reflection stripes; and `[D]` Fresnel X-Ray, `Y=mid` section contour, `COLLIDE` / `GAP` / `NAKED` callouts, and automatic **`4×` zoomed-in defect inset crops**.
+  - **Parameterized Single-Mode Channels**: `studio`, `diag`, `topo`, `zebra`, `ruler`, `xray`, `section` (4-way `45°/135°` mechanical cross-section tomography highlighting multi-part volumetric collisions in bright red cross-hatch), and `selectors` (depth-culled `[F0..Fn]` face & `[E0..En]` edge badges directly accepted as string selectors like `"F2"` or `"E28"` across `rs.*`).
+
+## Previous Highlights (`v0.2.0`)
 
 - **Multi-Face Solid Shelling, Edge Chamfers & Mechanical Primitives**:
   - `rs.Shell(solid, open_faces, thickness)` (`rs.ShellPolysurface`) hollows closed multi-face B-Rep solids (boxes, cylinders, cones, chamfered housings, non-convex L-brackets, and closed internal `BREP_WITH_VOIDS` cavities) using semantic face selectors (`"top"`, `"bottom"`, `"front"`, `"back"`, `"left"`, `"right"`), indices, or 3D points.

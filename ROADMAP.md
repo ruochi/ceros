@@ -1,10 +1,10 @@
 # Ceros Roadmap & Current Limitations
 
-A transparent overview of what works today in **Ceros `v0.2.0`**, what was delivered in `v0.2.0`, what remains **not yet implemented**, and what is planned next.
+A transparent overview of what works today in **Ceros `v0.3.0`**, what was delivered in `v0.3.0`, what remains **not yet implemented**, and what is planned next.
 
 ---
 
-## Works Today (`v0.2.0`)
+## Works Today (`v0.3.0`)
 
 - **Pure-Rust Double-Precision Rational NURBS & Spatial BVH Kernel (`ceros-core`)**:
   - Zero C/C++ dependencies, zero GPU required (`~2.2 MB` native binary, `~750 KB` gzipped universal `.wasm` binary, MIT license).
@@ -16,7 +16,9 @@ A transparent overview of what works today in **Ceros `v0.2.0`**, what was deliv
   - Watertight trimmed B-Rep booleans (`BooleanUnion`, `BooleanDifference`, `BooleanIntersection`, including coplanar faces and internal void shells `BREP_WITH_VOIDS`), `SplitBrep`, `TrimBrep`, `CapPlanarHoles`, `JoinSurfaces`, `ProjectCurveToSurface`, and `SectionBrep` (`AddSrfSectionCrvs`).
   - Multi-face solid shelling (`rs.Shell` / `rs.ShellPolysurface`) supporting semantic face queries (`"top"`, `"bottom"`, `"front"`, `"back"`, `"left"`, `"right"`), face indices, 3D points, non-convex prismatic solids (e.g. L-brackets), and closed internal voids (`None` / `[]`), alongside single-surface solid thickening (`OffsetSurface(..., create_solid=True)`).
   - Direct face-surgery rolling-ball solid edge fillets (`FilletEdges`) and symmetric edge chamfers (`ChamferEdges`) with index, 3D proximity point, `None`/all, and semantic selectors (`"top"`, `"bottom"`, `"vertical"`, `"horizontal"`, `"top_rim"`, `"bottom_rim"`, `"convex"`, `"concave"`, `"top+convex"`).
-  - Deterministic manifold & assembly contact-graph linter (`ceros lint`: `CLOSED_SOLID`, `OPEN_SHELL`, `DEGENERATE`, and pairwise `CONTACT`, `INTERSECTING`, `NEAR_GAP`, `DISJOINT`).
+  - Deterministic manifold, DFM wall-thickness (`min_wall`), & assembly contact-graph linter (`ceros lint`: `CLOSED_SOLID`, `OPEN_SHELL`, `DEGENERATE`, `< 0.60 mm` thin-wall warning, and pairwise `CONTACT`, `INTERSECTING`, `NEAR_GAP`, `DISJOINT`).
+  - SolidWorks-grade mechanical engineering feature layer (`ceros-brep::mech`): ISO `M1.6–M20` Fastener & Hole Wizard (`AddHole`, `AddCounterboreHole`, `AddCountersinkHole`, `AddTappedHole`, `AddHexNutHole`, `FastenerSpec`), stadium adjustment slots (`AddSlot`), face-anchored pockets & bosses (`AddPocket`, `AddBoss`, `FacePlane`), structural gusset ribs (`AddRib`), 2D mechanical sketch curves (`AddRoundedRect`, `AddSlotCurve`, `AddPolygon`, `ExtrudeSolid`), and `PolarPattern` / `LinearPattern` / `GridPattern`.
+  - Multi-channel zero-GPU AI Visual Diagnostic Renderer (`ceros debug`, `--style diag|topo|zebra|ruler|xray|section|selectors|studio`): `1920×1440` `2×2` master diagnostic sheet with millimeter rulers, trimmed NURBS `(u,v)` isocurves, semantic B-Rep edge colors, backface hazard stripes, `_Zebra` curvature continuity, 4-way hatched cross-section tomography with red collision cross-hatch, `4×` auto-zoom defect crops, and Set-of-Mark `[F0..Fn]` / `[E0..En]` visual badge addressing.
 - **Bidirectional CAD/Mesh I/O, Compact STEP/SVG & Zero-GPU Studio (`ceros-brep`)**:
   - **Bidirectional Import & Export**:
     - **ISO 10303-21 STEP AP214 (`.step` / `.stp`)**: Export with clamped cubic `B_SPLINE_CURVE_WITH_KNOTS` & collinear 2-point edge compression (~15× smaller files) + pure-Rust STEP importer (rational B-splines + analytic `PLANE` / `CYLINDRICAL_SURFACE` / `CONICAL_SURFACE` / `SPHERICAL_SURFACE` / `TOROIDAL_SURFACE` + `PCURVE` trims).
@@ -33,7 +35,7 @@ A transparent overview of what works today in **Ceros `v0.2.0`**, what was deliv
 
 ## Remaining Limitations & Not Yet Implemented
 
-To help users and AI agents plan accurately, the following capabilities remain outside `v0.2.0`:
+To help users and AI agents plan accurately, the following capabilities remain outside `v0.3.0`:
 
 ### 1. Complex Corner Fillets & Variable-Radius Blends
 - **Setback spherical corner blends & variable-radius fillets**: `rs.FilletEdges` and `rs.ChamferEdges` perform constant-radius/distance face surgery with mitered 2- and 3-edge corners. Complex high-valence vertices where `> 3` filleted edges collide, asymmetric `(d1, d2)` chamfers, variable-radius edge fillets, and concave fillets terminating on non-planar curved end faces are not supported yet.

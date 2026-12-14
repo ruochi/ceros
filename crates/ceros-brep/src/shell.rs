@@ -37,6 +37,27 @@ pub enum FaceSelector {
     Semantic(String),
 }
 
+fn parse_face_badge_token(tok: &str) -> Option<usize> {
+    let s = tok.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("face_").or_else(|| s.strip_prefix("face")) {
+        return rest.parse::<usize>().ok();
+    }
+    if let Some(rest) = s.strip_prefix('f') {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse::<usize>().ok();
+        }
+    }
+    // Support multi-part badge token like `P1F2`
+    if let Some(rest) = s.strip_prefix('p') {
+        if let Some((_, f_part)) = rest.split_once('f') {
+            if !f_part.is_empty() && f_part.chars().all(|c| c.is_ascii_digit()) {
+                return f_part.parse::<usize>().ok();
+            }
+        }
+    }
+    None
+}
+
 fn semantic_direction(token: &str) -> NurbsResult<Vec3> {
     match token {
         "top" | "+z" | "up" => Ok([0.0, 0.0, 1.0]),
@@ -118,6 +139,20 @@ pub fn pick_brep_faces(
                 for part in raw.split([',', '|']) {
                     let tok = part.trim().to_ascii_lowercase();
                     if tok.is_empty() {
+                        continue;
+                    }
+                    if let Some(badge_idx) = parse_face_badge_token(&tok) {
+                        if badge_idx >= faces.len() {
+                            return fail_hint(
+                                "BAD_FACE_INDEX",
+                                format!(
+                                    "pick_brep_faces: face badge '{tok}' (index {badge_idx}) is out of range (0..{}).",
+                                    faces.len() - 1
+                                ),
+                                "Use a face badge visible in `--style selectors` (`F0..Fn`).",
+                            );
+                        }
+                        push_unique(badge_idx);
                         continue;
                     }
                     let dir = semantic_direction(&tok)?;

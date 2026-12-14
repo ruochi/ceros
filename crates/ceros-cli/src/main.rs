@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ceros_brep::{StepUnit, ViewKind};
+use ceros_brep::{RenderStyle, StepUnit, ViewKind};
 use ceros_lang::{RunResult, Session};
 use serde_json::json;
 
@@ -27,7 +27,8 @@ USAGE:
 
 COMMANDS:
   eval [script|cad|-] Execute a Rhino Python / JS script (or convert an imported CAD file)
-  render <file|->     Render a 2x SSAA Studio PNG preview (--out preview.png --view quad)
+  render <file|->     Render Studio or AI diagnostic PNG (--out preview.png --style studio|diag|zebra|...)
+  debug <file|->      Render 2x2 AI Diagnostic Master Sheet PNG (1920x1440 default, --out debug.png)
   draw <file|->       Generate a 4-view HLR dimensioned vector SVG blueprint (--out part.svg)
   lint <file|->       Run manifold & multi-part assembly contact-graph lint
   inspect <file|->    Inspect scene objects, NURBS definitions, and exact Gauss mass properties
@@ -45,11 +46,13 @@ EVAL / IMPORT / EXPORT OPTIONS:
       --stl <PATH>        Export binary .stl mesh file
       --obj <PATH>        Export Wavefront .obj mesh/curve file
       --onbrep <PATH>     Export openNURBS ON_Brep topological JSON
-      --render <PATH>     Render Studio shaded .png preview
+      --render <PATH>     Render Studio / styled .png preview
+      --debug <PATH>      Render 2x2 AI Diagnostic Master Sheet .png (1920x1440)
       --draw <PATH>       Generate 4-view vector .svg engineering blueprint
       --view <VIEW>       Camera view: quad (default), perspective, top, front, right, iso
-      --width <PX>        PNG width in pixels (default: 1024)
-      --height <PX>       PNG height in pixels (default: 768)
+      --style <STYLE>     Render style: studio (default), diag (2x2), topo, zebra, ruler, xray, section, selectors
+      --width <PX>        PNG width in pixels (default: 1920 for diag, 1024 otherwise)
+      --height <PX>       PNG height in pixels (default: 1440 for diag, 768 otherwise)
       --unit <UNIT>       Length unit: mm (default), cm, m, inch
       --title <TITLE>     Product / blueprint title
       --id <ID_OR_NAME>   Target specific object ID or name (for inspect)
@@ -92,6 +95,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         "mcp" => mcp::serve_stdio().map_err(|e| format!("MCP stdio error: {e}")),
         "eval" => cmd_eval(&args[1..]),
         "render" => cmd_render(&args[1..]),
+        "debug" => cmd_debug(&args[1..]),
         "draw" => cmd_draw(&args[1..]),
         "lint" => cmd_lint(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
@@ -107,9 +111,13 @@ struct CliOpts {
     inline_code: Option<String>,
     imports: Vec<PathBuf>,
     outputs: Vec<(PathBuf, Option<&'static str>)>,
+    debug_outputs: Vec<PathBuf>,
     view: ViewKind,
+    style: RenderStyle,
+    style_explicit: bool,
     width: u32,
     height: u32,
+    size_explicit: bool,
     unit: StepUnit,
     title: Option<String>,
     target_id: Option<String>,
@@ -121,6 +129,7 @@ impl CliOpts {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut opts = Self {
             view: ViewKind::Quad,
+            style: RenderStyle::Studio,
             width: 1024,
             height: 768,
             unit: StepUnit::Mm,
@@ -182,6 +191,10 @@ impl CliOpts {
                     let p = resolve_output_path(&next_val(&mut i, a)?);
                     opts.outputs.push((p, Some("png")));
                 }
+                "--debug" => {
+                    let p = resolve_output_path(&next_val(&mut i, a)?);
+                    opts.debug_outputs.push(p);
+                }
                 "--draw" => {
                     let p = resolve_output_path(&next_val(&mut i, a)?);
                     opts.outputs.push((p, Some("svg")));
@@ -194,12 +207,22 @@ impl CliOpts {
                         )
                     })?;
                 }
+                "--style" => {
+                    let s = next_val(&mut i, a)?;
+                    opts.style = RenderStyle::parse(&s).ok_or_else(|| {
+                        format!(
+                            "Unknown style \"{s}\". Expected studio, diag, topo, zebra, ruler, xray, section, or selectors."
+                        )
+                    })?;
+                    opts.style_explicit = true;
+                }
                 "--width" => {
                     let w = next_val(&mut i, a)?;
                     opts.width = w
                         .parse::<u32>()
                         .map_err(|_| format!("Invalid --width \"{w}\"."))?
                         .clamp(64, 4096);
+                    opts.size_explicit = true;
                 }
                 "--height" => {
                     let h = next_val(&mut i, a)?;
@@ -207,6 +230,7 @@ impl CliOpts {
                         .parse::<u32>()
                         .map_err(|_| format!("Invalid --height \"{h}\"."))?
                         .clamp(64, 4096);
+                    opts.size_explicit = true;
                 }
                 "--unit" => {
                     let u = next_val(&mut i, a)?;
@@ -368,15 +392,45 @@ fn run_exports(
     opts: &CliOpts,
     title: Option<&str>,
 ) -> Result<Vec<ExportSummary>, String> {
-    let mut summaries = Vec::with_capacity(opts.outputs.len());
+    let (def_w, def_h) = opts.style.default_dimensions(opts.view);
+    let eff_w = if opts.size_explicit { opts.width } else { def_w };
+    let eff_h = if opts.size_explicit { opts.height } else { def_h };
+
+    let mut summaries = Vec::with_capacity(opts.outputs.len() + opts.debug_outputs.len());
     for (path, fmt) in &opts.outputs {
         let req = ExportRequest {
             path,
             format_override: *fmt,
             unit: opts.unit,
             view: opts.view,
-            width: opts.width,
-            height: opts.height,
+            style: opts.style,
+            width: eff_w,
+            height: eff_h,
+            title,
+            ids: None,
+        };
+        let summary = write_export(&session.doc, &req).map_err(|e| e.to_string())?;
+        summaries.push(summary);
+    }
+    for path in &opts.debug_outputs {
+        let diag_style = if opts.style_explicit {
+            opts.style
+        } else {
+            RenderStyle::Diag
+        };
+        let (dw, dh) = if opts.size_explicit {
+            (opts.width, opts.height)
+        } else {
+            diag_style.default_dimensions(opts.view)
+        };
+        let req = ExportRequest {
+            path,
+            format_override: Some("png"),
+            unit: opts.unit,
+            view: opts.view,
+            style: diag_style,
+            width: dw,
+            height: dh,
             title,
             ids: None,
         };
@@ -449,6 +503,9 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    let (def_w, def_h) = opts.style.default_dimensions(opts.view);
+    let eff_w = if opts.size_explicit { opts.width } else { def_w };
+    let eff_h = if opts.size_explicit { opts.height } else { def_h };
     let (session, _, title) = eval_into_session(&opts)?;
     let exports = run_exports(&session, &opts, title.as_deref())?;
     if opts.json {
@@ -459,10 +516,54 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     } else {
         for ex in &exports {
             println!(
-                "rendered {} ({}x{}, {}): {} ({} bytes)",
+                "rendered {} [{}] ({}x{}, {}): {} ({} bytes)",
                 opts.view.label(),
-                opts.width,
-                opts.height,
+                opts.style.label(),
+                eff_w,
+                eff_h,
+                ex.format,
+                ex.path,
+                ex.bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_debug(args: &[String]) -> Result<(), String> {
+    let mut opts = CliOpts::parse(args)?;
+    if !opts.style_explicit {
+        opts.style = RenderStyle::Diag;
+        opts.style_explicit = true;
+    }
+    if opts.outputs.is_empty() && opts.debug_outputs.is_empty() {
+        opts.outputs
+            .push((resolve_output_path("debug.png"), Some("png")));
+    } else {
+        for entry in &mut opts.outputs {
+            if entry.1.is_none() {
+                entry.1 = Some("png");
+            }
+        }
+    }
+    let (def_w, def_h) = opts.style.default_dimensions(opts.view);
+    let eff_w = if opts.size_explicit { opts.width } else { def_w };
+    let eff_h = if opts.size_explicit { opts.height } else { def_h };
+    let (session, _, title) = eval_into_session(&opts)?;
+    let exports = run_exports(&session, &opts, title.as_deref())?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&exports).map_err(|e| e.to_string())?
+        );
+    } else {
+        for ex in &exports {
+            println!(
+                "debug {} [{}] ({}x{}, {}): {} ({} bytes)",
+                opts.view.label(),
+                opts.style.label(),
+                eff_w,
+                eff_h,
                 ex.format,
                 ex.path,
                 ex.bytes
@@ -672,7 +773,12 @@ mod tests {
         assert!(spec::CEROS_SPEC.contains("rs.Shell"));
         assert!(spec::CEROS_SPEC.contains("rs.AddSweep2"));
         assert!(spec::CEROS_SPEC.contains("rs.AddThread"));
+        assert!(spec::CEROS_SPEC.contains("rs.AddHole"));
+        assert!(spec::CEROS_SPEC.contains("rs.AddSlot"));
+        assert!(spec::CEROS_SPEC.contains("rs.AddRib"));
         assert!(spec::CEROS_SPEC.contains("rs.PlaceOn"));
-        assert!(spec::CEROS_SPEC.len() < 4200);
+        assert!(spec::CEROS_SPEC.contains("zebra"));
+        assert!(spec::CEROS_SPEC.contains("selectors"));
+        assert!(spec::CEROS_SPEC.len() < 5800);
     }
 }

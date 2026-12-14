@@ -4,11 +4,13 @@ pub use ceros_core;
 
 pub mod brep;
 pub mod closest;
+pub mod diag_render;
 pub mod export_3mf;
 pub mod export_mesh;
 pub mod fillet_edge;
 pub mod import_cad;
 pub mod lint;
+pub mod mech;
 pub mod objects;
 pub mod offset_solid;
 pub mod render;
@@ -40,14 +42,20 @@ pub use fillet_edge::{
 };
 pub use import_cad::{import_obj, import_step, import_stl, ImportReport};
 pub use lint::{lint_objects, LintReport, ObjectLint, PairRelation, RelationKind};
+pub use mech::{
+    add_boss, add_rib, cut_holes, cut_pocket, cut_slot, extrude_closed_curve_solid, face_workplane,
+    iso_fastener_spec, regular_polygon_curve, rounded_rect_curve, slot_curve_2d, slot_curve_3d,
+    CutDepth, FaceCoord, FaceWorkplane, HoleDiameterSpec, HoleKind, IsoFastenerSpec, ProfileSpec,
+};
 pub use objects::{
     copy_region, curve_through, parse_color_str, ModelObject, NurbsCurve, NurbsSurface,
     ObjectAttributes, PolySurface,
 };
 pub use offset_solid::{offset_face, offset_surface_solid, offset_walls};
 pub use render::{
-    encode_png_rgb, encode_png_rgba, render_png, render_scene_png, RenderItem, RenderOptions,
-    ViewKind, STUDIO_BG_SRGB,
+    encode_png_rgb, encode_png_rgba, render_png, render_scene_png, render_scene_png_with_lint,
+    render_styled_png, EdgeRole, FaceLabel3D, RenderItem, RenderOptions, RenderStyle,
+    TypedEdgePolyline, ViewKind, STUDIO_BG_SRGB,
 };
 pub use shell::{pick_brep_faces, shell_solid, FaceSelector};
 pub use step::{export_step, ExportStepOptions, StepUnit};

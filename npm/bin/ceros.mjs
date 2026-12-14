@@ -33,6 +33,38 @@ const VIEW_LABELS = {
   isometric: "iso",
 };
 
+const STYLE_LABELS = {
+  studio: "studio",
+  shaded: "studio",
+  pbr: "studio",
+  diag: "diag",
+  diagnostic: "diag",
+  debug: "diag",
+  "2x2": "diag",
+  topo: "topo",
+  topology: "topo",
+  uv: "topo",
+  wire: "topo",
+  mesh: "topo",
+  zebra: "zebra",
+  stripes: "zebra",
+  curvature: "zebra",
+  ruler: "ruler",
+  rulers: "ruler",
+  ortho: "ruler",
+  xray: "xray",
+  "x-ray": "xray",
+  lint: "xray",
+  section: "section",
+  cut: "section",
+  hatch: "section",
+  selectors: "selectors",
+  selector: "selectors",
+  ids: "selectors",
+  faces: "selectors",
+  som: "selectors",
+};
+
 const VALID_UNITS = new Set(["mm", "cm", "m", "inch"]);
 const CAD_IMPORT_EXTS = new Set([".step", ".stp", ".3dm", ".stl", ".obj"]);
 
@@ -44,7 +76,8 @@ USAGE:
 
 COMMANDS:
   eval [script|cad|-] Execute a Rhino Python / JS script (or convert an imported CAD file)
-  render <file|->     Render a 2x SSAA Studio PNG preview (--out preview.png --view quad)
+  render <file|->     Render Studio or AI diagnostic PNG (--out preview.png --style studio|diag|zebra|...)
+  debug <file|->      Render 2x2 AI Diagnostic Master Sheet PNG (1920x1440 default, --out debug.png)
   draw <file|->       Generate a 4-view HLR dimensioned vector SVG blueprint (--out part.svg)
   lint <file|->       Run manifold & multi-part assembly contact-graph lint
   inspect <file|->    Inspect scene objects, NURBS definitions, and exact Gauss mass properties
@@ -62,11 +95,13 @@ EVAL / IMPORT / EXPORT OPTIONS:
       --stl <PATH>        Export binary .stl mesh file
       --obj <PATH>        Export Wavefront .obj mesh/curve file
       --onbrep <PATH>     Export openNURBS ON_Brep topological JSON
-      --render <PATH>     Render Studio shaded .png preview
+      --render <PATH>     Render Studio / styled .png preview
+      --debug <PATH>      Render 2x2 AI Diagnostic Master Sheet .png (1920x1440)
       --draw <PATH>       Generate 4-view vector .svg engineering blueprint
       --view <VIEW>       Camera view: quad (default), perspective, top, front, right, iso
-      --width <PX>        PNG width in pixels (default: 1024)
-      --height <PX>       PNG height in pixels (default: 768)
+      --style <STYLE>     Render style: studio (default), diag (2x2), topo, zebra, ruler, xray, section, selectors
+      --width <PX>        PNG width in pixels (default: 1920 for diag, 1024 otherwise)
+      --height <PX>       PNG height in pixels (default: 1440 for diag, 768 otherwise)
       --unit <UNIT>       Length unit: mm (default), cm, m, inch
       --title <TITLE>     Product / blueprint title
       --id <ID_OR_NAME>   Target specific object ID or name (for inspect)
@@ -86,11 +121,14 @@ function parseCliOpts(args) {
     inlineCode: null,
     /** @type {string[]} */
     imports: [],
-    /** @type {Array<{ path: string, format: string | null }>} */
+    /** @type {Array<{ path: string, format: string | null, style?: string }>} */
     outputs: [],
     view: "quad",
+    style: "studio",
+    styleExplicit: false,
     width: 1024,
     height: 768,
+    sizeExplicit: false,
     unit: "mm",
     title: null,
     targetId: null,
@@ -149,6 +187,9 @@ function parseCliOpts(args) {
       case "--render":
         opts.outputs.push({ path: resolveOutputPath(nextVal(a)), format: "png" });
         break;
+      case "--debug":
+        opts.outputs.push({ path: resolveOutputPath(nextVal(a)), format: "png", style: "diag" });
+        break;
       case "--draw":
         opts.outputs.push({ path: resolveOutputPath(nextVal(a)), format: "svg" });
         break;
@@ -163,6 +204,18 @@ function parseCliOpts(args) {
         opts.view = canonical;
         break;
       }
+      case "--style": {
+        const raw = nextVal(a).trim().toLowerCase();
+        const canonical = STYLE_LABELS[raw];
+        if (!canonical) {
+          throw new Error(
+            `Unknown style "${raw}". Expected studio, diag, topo, zebra, ruler, xray, section, or selectors.`
+          );
+        }
+        opts.style = canonical;
+        opts.styleExplicit = true;
+        break;
+      }
       case "--width": {
         const raw = nextVal(a);
         const n = Number.parseInt(raw, 10);
@@ -170,6 +223,7 @@ function parseCliOpts(args) {
           throw new Error(`Invalid --width "${raw}".`);
         }
         opts.width = Math.min(4096, Math.max(64, n));
+        opts.sizeExplicit = true;
         break;
       }
       case "--height": {
@@ -179,6 +233,7 @@ function parseCliOpts(args) {
           throw new Error(`Invalid --height "${raw}".`);
         }
         opts.height = Math.min(4096, Math.max(64, n));
+        opts.sizeExplicit = true;
         break;
       }
       case "--unit": {
@@ -336,17 +391,28 @@ async function evalIntoSession(opts) {
   return { session, run, activeObjects: active_objects, title };
 }
 
+function defaultDims(style, view) {
+  if (style === "diag") return [1920, 1440];
+  if (view === "quad") return [1280, 960];
+  return [1024, 768];
+}
+
 function runExports(session, opts, title) {
   const summaries = [];
   for (const entry of opts.outputs) {
+    const st = entry.style ?? opts.style;
+    const [defW, defH] = defaultDims(st, opts.view);
+    const effW = opts.sizeExplicit ? opts.width : defW;
+    const effH = opts.sizeExplicit ? opts.height : defH;
     const derivedTitle =
       title ?? path.basename(entry.path, path.extname(entry.path)) ?? undefined;
     const meta = session.exportWithMeta(entry.format, {
       path: entry.path,
       unit: opts.unit,
       view: opts.view,
-      width: opts.width,
-      height: opts.height,
+      style: st,
+      width: effW,
+      height: effH,
       title: derivedTitle,
     });
     fs.mkdirSync(path.dirname(entry.path), { recursive: true });
@@ -427,9 +493,45 @@ async function cmdRender(args) {
     if (opts.json) {
       console.log(JSON.stringify(exportsList, null, 2));
     } else {
+      const [defW, defH] = defaultDims(opts.style, opts.view);
+      const effW = opts.sizeExplicit ? opts.width : defW;
+      const effH = opts.sizeExplicit ? opts.height : defH;
       for (const ex of exportsList) {
         console.log(
-          `rendered ${opts.view} (${opts.width}x${opts.height}, ${ex.format}): ${ex.path} (${ex.bytes} bytes)`
+          `rendered ${opts.view} [${opts.style}] (${effW}x${effH}, ${ex.format}): ${ex.path} (${ex.bytes} bytes)`
+        );
+      }
+    }
+  } finally {
+    session.dispose();
+  }
+}
+
+async function cmdDebug(args) {
+  const opts = parseCliOpts(args);
+  if (!opts.styleExplicit) {
+    opts.style = "diag";
+    opts.styleExplicit = true;
+  }
+  if (opts.outputs.length === 0) {
+    opts.outputs.push({ path: resolveOutputPath("debug.png"), format: "png", style: opts.style });
+  } else {
+    for (const entry of opts.outputs) {
+      if (!entry.format) entry.format = "png";
+    }
+  }
+  const { session, title } = await evalIntoSession(opts);
+  try {
+    const exportsList = runExports(session, opts, title);
+    if (opts.json) {
+      console.log(JSON.stringify(exportsList, null, 2));
+    } else {
+      const [defW, defH] = defaultDims(opts.style, opts.view);
+      const effW = opts.sizeExplicit ? opts.width : defW;
+      const effH = opts.sizeExplicit ? opts.height : defH;
+      for (const ex of exportsList) {
+        console.log(
+          `debug ${opts.view} [${opts.style}] (${effW}x${effH}, ${ex.format}): ${ex.path} (${ex.bytes} bytes)`
         );
       }
     }
@@ -548,6 +650,9 @@ async function main() {
       return;
     case "render":
       await cmdRender(args.slice(1));
+      return;
+    case "debug":
+      await cmdDebug(args.slice(1));
       return;
     case "draw":
       await cmdDraw(args.slice(1));

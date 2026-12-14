@@ -1187,6 +1187,55 @@ pub fn pick_brep_edges(
                 push_unique(e);
             }
             EdgeSelector::Semantic(query) => {
+                // First check if query lists explicit visual badge tags like `"E28"`, `"P1E28"`, `"E16,E17"`
+                let comma_parts: Vec<String> = query
+                    .split([',', '|'])
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let parse_edge_badge = |s: &str| -> Option<usize> {
+                    if let Some(r) = s.strip_prefix("edge_").or_else(|| s.strip_prefix("edge")) {
+                        return r.parse::<usize>().ok();
+                    }
+                    if let Some(r) = s.strip_prefix('e') {
+                        if !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()) {
+                            return r.parse::<usize>().ok();
+                        }
+                    }
+                    if let Some(r) = s.strip_prefix('p') {
+                        if let Some((_, ep)) = r.split_once('e') {
+                            if !ep.is_empty() && ep.chars().all(|c| c.is_ascii_digit()) {
+                                return ep.parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    None
+                };
+                if !comma_parts.is_empty() && comma_parts.iter().all(|p| parse_edge_badge(p).is_some()) {
+                    for part in &comma_parts {
+                        let idx = parse_edge_badge(part).unwrap();
+                        if idx >= edges.len() {
+                            return fail_hint(
+                                "BAD_EDGE",
+                                format!(
+                                    "pick_brep_edges: edge badge '{part}' (index {idx}) is out of range (0..{}).",
+                                    edges.len().saturating_sub(1)
+                                ),
+                                "Use an edge tag visible in `--style selectors` (`E0..En`).",
+                            );
+                        }
+                        let e = &edges[idx];
+                        if e.kind != EdgeKind::Mated {
+                            return fail(
+                                "BAD_EDGE",
+                                format!("pick_brep_edges: edge E{idx} is not a two-face mated edge."),
+                            );
+                        }
+                        push_unique(e);
+                    }
+                    continue;
+                }
+
                 let tokens: Vec<String> = query
                     .split(['+', '&'])
                     .map(|t| t.trim().to_ascii_lowercase())

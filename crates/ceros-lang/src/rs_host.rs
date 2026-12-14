@@ -6,14 +6,17 @@
 use std::f64::consts::PI;
 
 use ceros_brep::{
-    boolean_faces, brep_closest_point, cap_planar_holes_faces, chamfer_solid_edges,
-    connected_components, curve_probe, curve_through, duplicate_edge_curves, face_intersections,
-    face_region, face_sample, fillet_solid_edges, group_shells, is_closed_solid, join_polylines,
-    minimum_distance, naked_edges, object_distance, object_probe, offset_surface_solid,
-    outward_signs, parse_color_str, planar_faces, project_curve_to_faces, require_closed,
-    section_faces_with_plane, shell_solid, split_brep_faces, trim_brep_faces, trim_brep_with_plane,
-    BooleanOp, EdgeSelector, FaceSelector, ModelObject, NurbsCurve, NurbsSurface, ObjectAttributes,
-    ObjectProbe, PolySurface,
+    add_boss, add_rib, boolean_faces, brep_closest_point, cap_planar_holes_faces,
+    chamfer_solid_edges, connected_components, curve_probe, curve_through, cut_holes, cut_pocket,
+    cut_slot, duplicate_edge_curves, extrude_closed_curve_solid, face_intersections, face_region,
+    face_sample, face_workplane, fillet_solid_edges, group_shells, is_closed_solid,
+    iso_fastener_spec, join_polylines, minimum_distance, naked_edges, object_distance,
+    object_probe, offset_surface_solid, outward_signs, parse_color_str, planar_faces,
+    project_curve_to_faces, regular_polygon_curve, require_closed, rounded_rect_curve,
+    section_faces_with_plane, shell_solid, slot_curve_2d, slot_curve_3d, split_brep_faces,
+    trim_brep_faces, trim_brep_with_plane, BooleanOp, CutDepth, EdgeSelector, FaceCoord,
+    FaceSelector, HoleDiameterSpec, HoleKind, ModelObject, NurbsCurve, NurbsSurface,
+    ObjectAttributes, ObjectProbe, PolySurface, ProfileSpec,
 };
 use ceros_core::arc::{arc_3pt, circle_3pt, make_arc};
 use ceros_core::construct::{
@@ -78,6 +81,19 @@ impl<'a> CallArgs<'a> {
             let nk = norm_key(k);
             if aliases.iter().any(|&a| nk == norm_key(a)) {
                 return Some(v);
+            }
+        }
+        // Also support JS trailing options object `{ union_to: disk, diameter: 22, ... }`
+        if let Some(last_arg) = self.args.last() {
+            if !is_plane_map(last_arg) {
+                if let Value::Map(entries) = last_arg {
+                    for &(ref k, ref v) in entries.iter().rev() {
+                        let nk = norm_key(k);
+                        if aliases.iter().any(|&a| nk == norm_key(a)) {
+                            return Some(v);
+                        }
+                    }
+                }
             }
         }
         None
@@ -3526,6 +3542,509 @@ impl RsHost for Document {
                 Ok(Value::List(out_ids))
             }
 
+            // ================================================================ 12. SolidWorks-Grade Mechanical Engineering Features
+            "faceplane" => {
+                let (_, faces, _) = get_faces(
+                    self,
+                    ca.req(0, &["solid", "objectid", "brep"], name, "solid")?,
+                    "facePlane solid",
+                )?;
+                let sel = parse_single_face_selector(ca.opt(1, &["face", "selector"]), "top", "facePlane face")?;
+                let wp = face_workplane(&faces, &sel, self.tolerance())?;
+                Ok(plane_to_val(&wp.plane))
+            }
+            "fastenerspec" => {
+                let s = ca
+                    .req(0, &["spec", "name"], name, "spec")?
+                    .as_str()
+                    .ok_or_else(|| NurbsError::new("BAD_SPEC", "fastenerSpec: expected ISO string like 'M4'."))?;
+                let iso = iso_fastener_spec(s)?;
+                Ok(Value::Map(vec![
+                    ("name".to_string(), Value::Str(iso.name.to_string())),
+                    ("nominal".to_string(), Value::Number(iso.nominal)),
+                    ("pitch".to_string(), Value::Number(iso.pitch)),
+                    ("clearance".to_string(), Value::Number(iso.clearance)),
+                    ("tap_drill".to_string(), Value::Number(iso.tap_drill)),
+                    ("cbore_diam".to_string(), Value::Number(iso.cbore_diam)),
+                    ("cbore_depth".to_string(), Value::Number(iso.cbore_depth)),
+                    ("csink_diam".to_string(), Value::Number(iso.csink_diam)),
+                    ("hex_flats".to_string(), Value::Number(iso.hex_flats)),
+                    ("hex_depth".to_string(), Value::Number(iso.hex_depth)),
+                ]))
+            }
+            "addroundedrect" | "addroundedrectangle" => {
+                let pl = to_plane(
+                    Some(ca.req(0, &["plane", "center", "origin"], name, "plane")?),
+                    "addRoundedRect plane",
+                )?;
+                let w = to_positive(ca.req(1, &["width", "w"], name, "width")?, "addRoundedRect width")?;
+                let h = to_positive(ca.req(2, &["height", "h"], name, "height")?, "addRoundedRect height")?;
+                let r = ca
+                    .opt(3, &["radius", "r", "cornerradius"])
+                    .map(|v| to_number(v, "addRoundedRect radius"))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let centered = ca
+                    .opt(4, &["centered"])
+                    .map(|v| to_bool(v, "centered"))
+                    .transpose()?
+                    .unwrap_or(true);
+                let crv = NurbsCurve::new(String::new(), rounded_rect_curve(&pl, w, h, r, centered)?)?;
+                Ok(Value::ObjectRef(self.register(ModelObject::Curve(crv))))
+            }
+            "addslotcurve" => {
+                let first = ca.req(0, &["plane", "start", "p0"], name, "plane_or_start")?;
+                let second = ca.req(1, &["length", "end", "p1"], name, "length_or_end")?;
+                let w_val = ca.req(2, &["width", "diameter", "spec"], name, "width")?;
+                let width = parse_width_or_iso_clearance(w_val, "addSlotCurve width")?;
+
+                let data = if second.as_f64().is_some() {
+                    // `(plane_or_origin, length, width, center_to_center=False)`
+                    let pl = to_plane(Some(first), "addSlotCurve plane")?;
+                    let len_val = to_positive(second, "addSlotCurve length")?;
+                    let c2c = ca
+                        .opt(3, &["centertocenter", "c2c"])
+                        .map(|v| to_bool(v, "centerToCenter"))
+                        .transpose()?
+                        .unwrap_or(false);
+                    let half_span = if c2c {
+                        0.5 * len_val
+                    } else {
+                        if len_val < width - 1e-9 {
+                            return fail_hint(
+                                "BAD_SLOT_LENGTH",
+                                format!("addSlotCurve: overall slot length ({len_val}) must be >= width ({width})."),
+                                "Pass length >= width, or set center_to_center=True.",
+                            );
+                        }
+                        0.5 * (len_val - width).max(0.0)
+                    };
+                    slot_curve_2d(&pl, [-half_span, 0.0], [half_span, 0.0], width)?
+                } else {
+                    // `(p0, p1, width, normal=[0,0,1])`
+                    let p0 = to_point(first, "addSlotCurve start")?;
+                    let p1 = to_point(second, "addSlotCurve end")?;
+                    let normal = ca
+                        .opt(3, &["normal", "axis"])
+                        .map(|v| to_point(v, "addSlotCurve normal"))
+                        .transpose()?
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    slot_curve_3d(p0, p1, width, normal)?
+                };
+                let crv = NurbsCurve::new(String::new(), data)?;
+                Ok(Value::ObjectRef(self.register(ModelObject::Curve(crv))))
+            }
+            "addpolygon" => {
+                let pl = to_plane(
+                    Some(ca.req(0, &["plane", "center", "origin"], name, "plane")?),
+                    "addPolygon plane",
+                )?;
+                let size = to_positive(
+                    ca.req(1, &["radius", "size", "acrossflats"], name, "radius")?,
+                    "addPolygon radius",
+                )?;
+                let sides = ca
+                    .opt(2, &["sides", "count", "n"])
+                    .map(|v| to_number(v, "addPolygon sides"))
+                    .transpose()?
+                    .unwrap_or(6.0)
+                    .round() as usize;
+                let across_flats = ca
+                    .opt(3, &["acrossflats", "flats"])
+                    .map(|v| to_bool(v, "acrossFlats"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let crv = NurbsCurve::new(
+                    String::new(),
+                    regular_polygon_curve(&pl, size, sides, across_flats)?,
+                )?;
+                Ok(Value::ObjectRef(self.register(ModelObject::Curve(crv))))
+            }
+            "extrudesolid" => {
+                let c = get_curve(
+                    self,
+                    ca.req(0, &["curve", "profile", "curveid"], name, "curve")?,
+                    "extrudeSolid curve",
+                )?;
+                let dir_val = ca.req(1, &["height", "direction", "distance", "vector"], name, "height")?;
+                let tol = self.tolerance();
+                let extrude_vec = if let Some(h) = dir_val.as_f64() {
+                    if !h.is_finite() || h.abs() <= tol {
+                        return fail("BAD_HEIGHT", format!("extrudeSolid: height must be non-zero, got {h}."));
+                    }
+                    let pts = c.points();
+                    let (_, mut n, _) = ceros_brep::fit_plane(&pts);
+                    if length(n) < 0.5 {
+                        n = [0.0, 0.0, 1.0];
+                    } else if n[2] < -0.5 || (n[2].abs() <= 0.5 && (n[0] + n[1]) < 0.0) {
+                        // Default positive scalar extrusion along canonical +Z / positive half-space!
+                        n = scale(n, -1.0);
+                    }
+                    scale(n, h)
+                } else {
+                    to_point(dir_val, "extrudeSolid direction")?
+                };
+                let faces = extrude_closed_curve_solid(&c.data, extrude_vec, tol)?;
+                let obj = ModelObject::from_faces(String::new(), faces, ObjectAttributes::default())?;
+                Ok(Value::ObjectRef(self.register(obj)))
+            }
+            "addhole"
+            | "addcounterborehole"
+            | "addcborehole"
+            | "addcountersinkhole"
+            | "addcsinkhole"
+            | "addtappedhole"
+            | "addhexnuthole" => {
+                let (obj_id, faces, attrs) = get_faces(
+                    self,
+                    ca.req(0, &["solid", "objectid", "brep"], name, "solid")?,
+                    "addHole solid",
+                )?;
+                let face_sel = parse_single_face_selector(
+                    ca.opt(1, &["face", "faceselector"]),
+                    "top",
+                    "addHole face",
+                )?;
+                let positions = match ca.opt(2, &["at", "point", "points", "position", "positions"]) {
+                    Some(v) => parse_face_coords(v, "addHole at")?,
+                    None => vec![FaceCoord::Local2D([0.0, 0.0])],
+                };
+                let spec_val = ca.opt(3, &["spec", "diameter", "size"]);
+                let spec = parse_hole_spec(spec_val, "M4", "addHole spec")?;
+                let depth = parse_cut_depth(ca.opt(4, &["depth"]), "addHole depth")?;
+
+                let default_kind = match key.as_str() {
+                    "addcounterborehole" | "addcborehole" => HoleKind::Counterbore,
+                    "addcountersinkhole" | "addcsinkhole" => HoleKind::Countersink,
+                    "addtappedhole" => {
+                        let helical = ca
+                            .opt(5, &["helical", "threaded"])
+                            .map(|v| to_bool(v, "helical"))
+                            .transpose()?
+                            .unwrap_or(false);
+                        if helical {
+                            HoleKind::Threaded
+                        } else {
+                            HoleKind::TapDrill
+                        }
+                    }
+                    "addhexnuthole" => HoleKind::HexNut,
+                    _ => HoleKind::Clearance,
+                };
+                let kind = match ca.kw(&["kind", "type", "holestyle", "style"]) {
+                    Some(v) => {
+                        let ks = v.as_str().ok_or_else(|| {
+                            NurbsError::new("BAD_HOLE_KIND", "addHole kind must be a string.")
+                        })?;
+                        HoleKind::parse(ks)?
+                    }
+                    None => {
+                        if key == "addhole" {
+                            if let Some(v5) = args.get(5).filter(|v| v.as_str().is_some()) {
+                                HoleKind::parse(v5.as_str().unwrap())?
+                            } else {
+                                default_kind
+                            }
+                        } else {
+                            default_kind
+                        }
+                    }
+                };
+                let cb_diam = ca
+                    .kw(&["cborediam", "cborediameter", "csinkdiam", "headdiameter"])
+                    .map(|v| to_positive(v, "addHole head diameter"))
+                    .transpose()?;
+                let cb_depth = ca
+                    .kw(&["cboredepth", "headdepth", "nutdepth"])
+                    .map(|v| to_positive(v, "addHole head depth"))
+                    .transpose()?;
+
+                let new_faces = cut_holes(
+                    &faces,
+                    &face_sel,
+                    &positions,
+                    &spec,
+                    kind,
+                    depth,
+                    cb_diam,
+                    cb_depth,
+                    self.tolerance(),
+                )?;
+                let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
+                let id = self.replace(&obj_id, new_obj)?;
+                Ok(Value::ObjectRef(id))
+            }
+            "addslot" => {
+                let (obj_id, faces, attrs) = get_faces(
+                    self,
+                    ca.req(0, &["solid", "objectid", "brep"], name, "solid")?,
+                    "addSlot solid",
+                )?;
+                let face_sel = parse_single_face_selector(
+                    ca.opt(1, &["face", "faceselector"]),
+                    "top",
+                    "addSlot face",
+                )?;
+                let start = parse_face_coord(
+                    ca.req(2, &["start", "p0", "a"], name, "start")?,
+                    "addSlot start",
+                )?;
+                let end = parse_face_coord(
+                    ca.req(3, &["end", "p1", "b"], name, "end")?,
+                    "addSlot end",
+                )?;
+                let w_val = ca.req(4, &["width", "diameter", "spec"], name, "width")?;
+                let width = parse_width_or_iso_clearance(w_val, "addSlot width")?;
+                let depth = parse_cut_depth(ca.opt(5, &["depth"]), "addSlot depth")?;
+
+                let new_faces = cut_slot(
+                    &faces,
+                    &face_sel,
+                    start,
+                    end,
+                    width,
+                    depth,
+                    self.tolerance(),
+                )?;
+                let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
+                let id = self.replace(&obj_id, new_obj)?;
+                Ok(Value::ObjectRef(id))
+            }
+            "addpocket" | "pocket" => {
+                let (obj_id, faces, attrs) = get_faces(
+                    self,
+                    ca.req(0, &["solid", "objectid", "brep"], name, "solid")?,
+                    "addPocket solid",
+                )?;
+                let face_sel = parse_single_face_selector(
+                    ca.opt(1, &["face", "faceselector"]),
+                    "top",
+                    "addPocket face",
+                )?;
+                let profile = parse_profile_spec(self, &ca, 2, "addPocket")?;
+                let depth_val = if ca.kw(&["profile", "curve"]).is_some()
+                    || args.get(2).is_some_and(|v| try_resolve_obj(self, v).is_some())
+                {
+                    ca.opt(3, &["depth"])
+                } else {
+                    ca.kw(&["depth"])
+                };
+                let depth = parse_cut_depth(depth_val, "addPocket depth")?;
+
+                let new_faces = cut_pocket(&faces, &face_sel, &profile, depth, self.tolerance())?;
+                let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
+                let id = self.replace(&obj_id, new_obj)?;
+                Ok(Value::ObjectRef(id))
+            }
+            "addboss" | "boss" => {
+                let (obj_id, faces, attrs) = get_faces(
+                    self,
+                    ca.req(0, &["solid", "objectid", "brep"], name, "solid")?,
+                    "addBoss solid",
+                )?;
+                let face_sel = parse_single_face_selector(
+                    ca.opt(1, &["face", "faceselector"]),
+                    "top",
+                    "addBoss face",
+                )?;
+                let profile = parse_profile_spec(self, &ca, 2, "addBoss")?;
+                let h_val = if ca.kw(&["height", "extrude", "h"]).is_some() {
+                    ca.kw(&["height", "extrude", "h"]).unwrap()
+                } else if args.get(2).is_some_and(|v| try_resolve_obj(self, v).is_some()) {
+                    ca.req(3, &["height", "extrude", "h"], name, "height")?
+                } else {
+                    ca.req(2, &["height", "extrude", "h"], name, "height")?
+                };
+                let height = to_positive(h_val, "addBoss height")?;
+
+                let new_faces = add_boss(&faces, &face_sel, &profile, height, self.tolerance())?;
+                let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
+                let id = self.replace(&obj_id, new_obj)?;
+                Ok(Value::ObjectRef(id))
+            }
+            "addrib" | "rib" => {
+                let (obj_id, faces, attrs) = get_faces(
+                    self,
+                    ca.req(0, &["solid", "objectid", "brep"], name, "solid")?,
+                    "addRib solid",
+                )?;
+                let new_faces = if let Some(pts_val) = ca.kw(&["points", "polygon"]) {
+                    let pts = to_points(pts_val, "addRib points", 3)?;
+                    let thick = ca
+                        .opt(1, &["thickness", "width"])
+                        .map(|v| to_positive(v, "addRib thickness"))
+                        .transpose()?
+                        .unwrap_or(3.0);
+                    add_rib(
+                        &faces,
+                        [0.0; 3],
+                        [0.0; 3],
+                        thick,
+                        [0.0, 0.0, 1.0],
+                        Some(&pts),
+                        self.tolerance(),
+                    )?
+                } else {
+                    let p0 = to_point(ca.req(1, &["p0", "start", "top"], name, "p0")?, "addRib p0")?;
+                    let p1 = to_point(ca.req(2, &["p1", "end", "foot"], name, "p1")?, "addRib p1")?;
+                    let thick = ca
+                        .opt(3, &["thickness", "width"])
+                        .map(|v| to_positive(v, "addRib thickness"))
+                        .transpose()?
+                        .unwrap_or(3.0);
+                    let up = ca
+                        .opt(4, &["up", "upaxis", "axis"])
+                        .map(|v| to_point(v, "addRib up"))
+                        .transpose()?
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    add_rib(&faces, p0, p1, thick, up, None, self.tolerance())?
+                };
+                let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
+                let id = self.replace(&obj_id, new_obj)?;
+                Ok(Value::ObjectRef(id))
+            }
+            "polarpattern" | "polararray" => {
+                let src_id = resolve_object_id(
+                    self,
+                    ca.req(0, &["objectid", "object", "ref"], name, "objectId")?,
+                    "polarPattern objectId",
+                )?;
+                let count = to_number(ca.req(1, &["count", "n"], name, "count")?, "polarPattern count")?
+                    .round() as isize;
+                if count < 1 {
+                    return fail("BAD_COUNT", format!("polarPattern: count must be >= 1, got {count}."));
+                }
+                let angle_deg = ca
+                    .opt(2, &["angle", "angledegrees", "fillangle"])
+                    .map(|v| to_number(v, "polarPattern angle"))
+                    .transpose()?
+                    .unwrap_or(360.0);
+                let center = ca
+                    .opt(3, &["center", "origin"])
+                    .map(|v| to_point(v, "polarPattern center"))
+                    .transpose()?
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let axis = ca
+                    .opt(4, &["axis", "normal"])
+                    .map(|v| to_point(v, "polarPattern axis"))
+                    .transpose()?
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                if length(axis) < 1e-9 {
+                    return fail("BAD_AXIS", "polarPattern: axis must be non-zero.");
+                }
+
+                let step_deg = if count == 1 {
+                    0.0
+                } else if (angle_deg.abs() - 360.0).abs() <= 1e-6 {
+                    angle_deg / (count as f64)
+                } else {
+                    angle_deg / ((count - 1) as f64)
+                };
+
+                let mut ids = Vec::with_capacity(count as usize);
+                ids.push(src_id.clone());
+                for i in 1..(count as usize) {
+                    let rad = (step_deg * (i as f64)).to_radians();
+                    let m = xform::rotation(rad, axis, center);
+                    ids.push(self.apply_xform(&src_id, &m, true));
+                }
+                finish_pattern_op(self, &ca, ids, name)
+            }
+            "linearpattern" | "lineararray" => {
+                let src_id = resolve_object_id(
+                    self,
+                    ca.req(0, &["objectid", "object", "ref"], name, "objectId")?,
+                    "linearPattern objectId",
+                )?;
+                let dir_raw = to_point(
+                    ca.req(1, &["direction", "step", "vector"], name, "direction")?,
+                    "linearPattern direction",
+                )?;
+                let count = to_number(ca.req(2, &["count", "n"], name, "count")?, "linearPattern count")?
+                    .round() as isize;
+                if count < 1 {
+                    return fail("BAD_COUNT", format!("linearPattern: count must be >= 1, got {count}."));
+                }
+                let step_vec = if let Some(sp_val) = ca.opt(3, &["spacing", "distance"]) {
+                    let sp = to_number(sp_val, "linearPattern spacing")?;
+                    let u = normalize(dir_raw);
+                    if length(u) < 0.5 {
+                        return fail("BAD_DIRECTION", "linearPattern: direction must be non-zero.");
+                    }
+                    scale(u, sp)
+                } else {
+                    dir_raw
+                };
+
+                let mut ids = Vec::with_capacity(count as usize);
+                ids.push(src_id.clone());
+                for i in 1..(count as usize) {
+                    let m = xform::translation(scale(step_vec, i as f64));
+                    ids.push(self.apply_xform(&src_id, &m, true));
+                }
+                finish_pattern_op(self, &ca, ids, name)
+            }
+            "gridpattern" | "rectangularpattern" | "rectarray" => {
+                let src_id = resolve_object_id(
+                    self,
+                    ca.req(0, &["objectid", "object", "ref"], name, "objectId")?,
+                    "gridPattern objectId",
+                )?;
+                let nx = to_number(ca.req(1, &["countx", "nx"], name, "countX")?, "gridPattern countX")?
+                    .round() as isize;
+                let ny = to_number(ca.req(2, &["county", "ny"], name, "countY")?, "gridPattern countY")?
+                    .round() as isize;
+                if nx < 1 || ny < 1 {
+                    return fail("BAD_COUNT", format!("gridPattern: countX ({nx}) and countY ({ny}) must be >= 1."));
+                }
+                let sx = to_number(
+                    ca.req(3, &["spacingx", "dx", "stepx"], name, "spacingX")?,
+                    "gridPattern spacingX",
+                )?;
+                let sy = to_number(
+                    ca.req(4, &["spacingy", "dy", "stepy"], name, "spacingY")?,
+                    "gridPattern spacingY",
+                )?;
+                let pl = to_plane(ca.opt(5, &["plane"]), "gridPattern plane")?;
+                let centered = ca
+                    .opt(6, &["centered"])
+                    .map(|v| to_bool(v, "centered"))
+                    .transpose()?
+                    .unwrap_or(false);
+
+                let u0 = if centered {
+                    -0.5 * ((nx - 1) as f64) * sx
+                } else {
+                    0.0
+                };
+                let v0 = if centered {
+                    -0.5 * ((ny - 1) as f64) * sy
+                } else {
+                    0.0
+                };
+
+                // Move original `src_id` to `(0, 0)` grid slot (`(u0, v0)`) and clone remaining `nx * ny - 1` slots!
+                let base_delta = add(scale(pl.x_axis, u0), scale(pl.y_axis, v0));
+                if length(base_delta) > 1e-12 {
+                    self.apply_xform(&src_id, &xform::translation(base_delta), false);
+                }
+                let mut ids = Vec::with_capacity((nx * ny) as usize);
+                ids.push(src_id.clone());
+                for iy in 0..(ny as usize) {
+                    for ix in 0..(nx as usize) {
+                        if ix == 0 && iy == 0 {
+                            continue;
+                        }
+                        let delta = add(
+                            scale(pl.x_axis, (ix as f64) * sx),
+                            scale(pl.y_axis, (iy as f64) * sy),
+                        );
+                        ids.push(self.apply_xform(&src_id, &xform::translation(delta), true));
+                    }
+                }
+                finish_pattern_op(self, &ca, ids, name)
+            }
+
             _ => fail_hint(
                 "UNKNOWN_RS_METHOD",
                 format!("Unknown rhinoscriptsyntax function `rs.{name}`."),
@@ -3701,4 +4220,254 @@ fn parse_xform_matrix(v: &Value) -> NurbsResult<Xform> {
         }
     }
     Ok(m)
+}
+
+// ---------------------------------------------------------------- Mechanical Engineering Feature Parsers
+
+fn parse_single_face_selector(
+    v: Option<&Value>,
+    default_tok: &str,
+    what: &str,
+) -> NurbsResult<FaceSelector> {
+    let sels = parse_face_selectors(v, what)?;
+    Ok(sels
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| FaceSelector::Semantic(default_tok.to_string())))
+}
+
+fn parse_face_coord(v: &Value, what: &str) -> NurbsResult<FaceCoord> {
+    let items = v.as_list().ok_or_else(|| {
+        NurbsError::with_hint(
+            "BAD_COORD",
+            format!("{what}: expected [u, v] face-local offset or [x, y, z] 3D point, got {v}."),
+            "Pass [u, v] (mm offset from face center) or [x, y, z] (world 3D point).",
+        )
+    })?;
+    match items.len() {
+        2 => Ok(FaceCoord::Local2D([
+            to_number(&items[0], "u")?,
+            to_number(&items[1], "v")?,
+        ])),
+        3 => Ok(FaceCoord::World3D([
+            to_number(&items[0], "x")?,
+            to_number(&items[1], "y")?,
+            to_number(&items[2], "z")?,
+        ])),
+        _ => fail(
+            "BAD_COORD",
+            format!("{what}: expected 2D [u, v] or 3D [x, y, z] point, got length {}.", items.len()),
+        ),
+    }
+}
+
+fn parse_face_coords(v: &Value, what: &str) -> NurbsResult<Vec<FaceCoord>> {
+    let items = v.as_list().ok_or_else(|| {
+        NurbsError::new(
+            "BAD_COORDS",
+            format!("{what}: expected [u, v], [x, y, z], or a list of coordinates, got {v}."),
+        )
+    })?;
+    if items.is_empty() {
+        return fail("EMPTY_POSITIONS", format!("{what}: coordinate list cannot be empty."));
+    }
+    if (items.len() == 2 || items.len() == 3) && items.iter().all(|x| x.as_f64().is_some()) {
+        return Ok(vec![parse_face_coord(v, what)?]);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        out.push(parse_face_coord(item, &format!("{what}[{i}]"))?);
+    }
+    Ok(out)
+}
+
+fn parse_cut_depth(v: Option<&Value>, what: &str) -> NurbsResult<CutDepth> {
+    match v {
+        None | Some(Value::Null) => Ok(CutDepth::ThroughAll),
+        Some(Value::Str(s)) => {
+            let low = s.trim().to_ascii_lowercase().replace(['-', '_'], "");
+            if low == "through" || low == "throughall" || low == "all" || low == "thru" {
+                Ok(CutDepth::ThroughAll)
+            } else if let Ok(d) = s.trim().parse::<f64>() {
+                Ok(CutDepth::Blind(d))
+            } else {
+                fail_hint(
+                    "BAD_DEPTH",
+                    format!("{what}: unknown depth string '{s}'."),
+                    "Use 'through' (or None) for through-all, or a positive number in mm for blind depth.",
+                )
+            }
+        }
+        Some(val) => Ok(CutDepth::Blind(to_positive(val, what)?)),
+    }
+}
+
+fn parse_hole_spec(
+    v: Option<&Value>,
+    default_iso: &str,
+    what: &str,
+) -> NurbsResult<HoleDiameterSpec> {
+    match v {
+        None | Some(Value::Null) => HoleDiameterSpec::parse_str(default_iso),
+        Some(Value::Str(s)) => HoleDiameterSpec::parse_str(s),
+        Some(val) => Ok(HoleDiameterSpec::Diameter(to_positive(val, what)?)),
+    }
+}
+
+fn parse_width_or_iso_clearance(v: &Value, what: &str) -> NurbsResult<f64> {
+    if let Some(s) = v.as_str() {
+        if let Ok(d) = s.trim().parse::<f64>() {
+            if !(d > 0.0 && d.is_finite()) {
+                return fail("BAD_WIDTH", format!("{what}: width must be > 0, got {d}."));
+            }
+            return Ok(d);
+        }
+        return Ok(iso_fastener_spec(s)?.clearance);
+    }
+    to_positive(v, what)
+}
+
+fn parse_profile_spec(
+    doc: &Document,
+    ca: &CallArgs<'_>,
+    pos_idx: usize,
+    fn_name: &str,
+) -> NurbsResult<ProfileSpec> {
+    if let Some(prof_val) = ca.kw(&["profile", "curve", "curveid"]) {
+        let c = get_curve(doc, prof_val, &format!("{fn_name} profile"))?;
+        return Ok(ProfileSpec::Curve(c.data));
+    }
+    if let Some(pos_val) = ca.args.get(pos_idx) {
+        if matches!(try_resolve_obj(doc, pos_val), Some(ModelObject::Curve(_))) {
+            let c = get_curve(doc, pos_val, &format!("{fn_name} profile"))?;
+            return Ok(ProfileSpec::Curve(c.data));
+        }
+    }
+
+    let center = match ca.kw(&["at", "center", "point", "position"]) {
+        Some(v) => parse_face_coord(v, &format!("{fn_name} at"))?,
+        None => FaceCoord::Local2D([0.0, 0.0]),
+    };
+
+    if let Some(sides_val) = ca.kw(&["sides"]) {
+        let sides = to_number(sides_val, "sides")?.round() as usize;
+        let size = if let Some(af) = ca.kw(&["acrossflats", "flats"]) {
+            let s = to_positive(af, "acrossFlats")?;
+            return Ok(ProfileSpec::Polygon {
+                center,
+                size: s,
+                sides,
+                across_flats: true,
+            });
+        } else {
+            to_positive(
+                ca.kw(&["size", "radius"])
+                    .ok_or_else(|| NurbsError::new("MISSING_ARG", format!("{fn_name}: polygon needs `size` or `across_flats`.")))?,
+                "size",
+            )?
+        };
+        return Ok(ProfileSpec::Polygon {
+            center,
+            size,
+            sides,
+            across_flats: false,
+        });
+    }
+
+    if let Some(d_val) = ca.kw(&["diameter", "diam"]) {
+        return Ok(ProfileSpec::Circle {
+            center,
+            diameter: parse_width_or_iso_clearance(d_val, &format!("{fn_name} diameter"))?,
+        });
+    }
+    if let Some(r_val) = ca.kw(&["circleradius"]) {
+        return Ok(ProfileSpec::Circle {
+            center,
+            diameter: 2.0 * to_positive(r_val, &format!("{fn_name} circleRadius"))?,
+        });
+    }
+
+    if let (Some(w_val), Some(h_val)) = (
+        ca.kw(&["width", "w", "dx"]),
+        ca.kw(&["length", "depth2d", "span", "dy"]).or_else(|| {
+            if fn_name == "addPocket" {
+                ca.kw(&["height", "h"])
+            } else {
+                ca.kw(&["widthy", "ly"])
+            }
+        }),
+    ) {
+        let corner_radius = ca
+            .kw(&["radius", "cornerradius", "r"])
+            .map(|v| to_number(v, "cornerRadius"))
+            .transpose()?
+            .unwrap_or(0.0);
+        return Ok(ProfileSpec::Rect {
+            center,
+            width: to_positive(w_val, "width")?,
+            height: to_positive(h_val, "length/height")?,
+            corner_radius,
+        });
+    }
+
+    fail_hint(
+        "MISSING_PROFILE",
+        format!("{fn_name}: specify `profile=curve_id`, `diameter=...`, or `width=...` & `length=...` (/`height=...`)."),
+        "Example: rs.AddPocket(part, 'top', diameter=22.0, depth=7.0) or rs.AddBoss(part, 'top', width=20, length=16, radius=3, height=6).",
+    )
+}
+
+fn finish_pattern_op(
+    doc: &mut Document,
+    ca: &CallArgs<'_>,
+    pattern_ids: Vec<String>,
+    fn_name: &str,
+) -> NurbsResult<Value> {
+    let tol = doc.tolerance();
+    if let Some(target_val) = ca.kw(&["unionto", "mergeto"]) {
+        let (target_id, mut acc, attrs) = get_faces(doc, target_val, &format!("{fn_name} union_to"))?;
+        require_closed(&acc, tol, fn_name)?;
+        for pid in &pattern_ids {
+            if pid == &target_id {
+                continue;
+            }
+            let tool_faces = doc.lookup(pid).unwrap().faces()?;
+            require_closed(&tool_faces, tol, fn_name)?;
+            acc = boolean_faces(&acc, &tool_faces, BooleanOp::Union, tol)?;
+        }
+        for pid in &pattern_ids {
+            if pid != &target_id {
+                doc.unregister(pid);
+            }
+        }
+        let new_obj = ModelObject::from_faces(String::new(), acc, attrs)?;
+        let out_id = doc.replace(&target_id, new_obj)?;
+        return Ok(Value::ObjectRef(out_id));
+    }
+
+    if let Some(target_val) = ca.kw(&["subtractfrom", "cutfrom"]) {
+        let (target_id, mut acc, attrs) =
+            get_faces(doc, target_val, &format!("{fn_name} subtract_from"))?;
+        require_closed(&acc, tol, fn_name)?;
+        for pid in &pattern_ids {
+            if pid == &target_id {
+                continue;
+            }
+            let tool_faces = doc.lookup(pid).unwrap().faces()?;
+            require_closed(&tool_faces, tol, fn_name)?;
+            acc = boolean_faces(&acc, &tool_faces, BooleanOp::Difference, tol)?;
+        }
+        for pid in &pattern_ids {
+            if pid != &target_id {
+                doc.unregister(pid);
+            }
+        }
+        let new_obj = ModelObject::from_faces(String::new(), acc, attrs)?;
+        let out_id = doc.replace(&target_id, new_obj)?;
+        return Ok(Value::ObjectRef(out_id));
+    }
+
+    Ok(Value::List(
+        pattern_ids.into_iter().map(Value::ObjectRef).collect(),
+    ))
 }

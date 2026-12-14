@@ -3,25 +3,28 @@
 
 use ceros_core::curve::{curve_derivs, curve_domain, curve_point, CurveData};
 use ceros_core::errors::{fail, fail_hint, NurbsResult};
-use ceros_core::geom2d::Region;
+use ceros_core::geom2d::{point_in_region, Region};
 use ceros_core::interp::fit_polyline_cubic;
 use ceros_core::knot_ops::{
     clamp_curve, clamp_surface, flip_region_v, flip_surface, reverse_curve, transform_curve,
     transform_surface,
 };
 use ceros_core::knots::{normalize_knot_input, validate_knots};
-use ceros_core::measure::is_curve_closed;
+use ceros_core::measure::{is_curve_closed, surface_closest_param};
 use ceros_core::mesh_types::{MeshData, PolylineData, TessellateOptions};
 use ceros_core::surface::{
     surface_derivs, surface_domain_u, surface_domain_v, surface_point, SurfaceData,
 };
 use ceros_core::tessellate::{default_tolerance, safe_normal, tessellate_curve, tessellate_surface};
-use ceros_core::vec::{distance, from_homogeneous, normalize, to_homogeneous, Vec2, Vec3, Vec4};
+use ceros_core::vec::{
+    add, distance, dot, from_homogeneous, normalize, scale, to_homogeneous, Vec2, Vec3, Vec4,
+};
 use ceros_core::xform::Xform;
 use serde::{Deserialize, Serialize};
 
+use crate::brep::{face_region, face_sample, is_closed_solid, outward_signs};
 use crate::fillet_edge::{brep_edges, EdgeKind};
-use crate::render::RenderItem;
+use crate::render::{EdgeRole, FaceLabel3D, RenderItem, TypedEdgePolyline};
 
 const fn default_metallic() -> f32 {
     0.12
@@ -681,14 +684,13 @@ impl ModelObject {
         (corners, lo, hi)
     }
 
-    /// Convert into a studio/blueprint [`RenderItem`] with scale-adaptive tessellated geometry,
-    /// PBR material, and deduplicated non-seam 3D B-Rep edge polylines.
+    /// Convert into a studio/blueprint/diagnostic [`RenderItem`] with scale-adaptive tessellated geometry,
+    /// PBR material, outward-oriented normals, classified semantic B-Rep edges, trimmed NURBS UV isocurves,
+    /// and canonical `[F0..Fn]` face selector sample labels.
     pub fn to_render_item(&self, tol: f64) -> RenderItem {
         let attrs = self.attributes();
-        let display_name = attrs
-            .name
-            .clone()
-            .unwrap_or_else(|| self.id().to_string());
+        let obj_id = self.id().to_string();
+        let display_name = attrs.name.clone().unwrap_or_else(|| obj_id.clone());
 
         match self {
             Self::Curve(c) => {
@@ -700,9 +702,11 @@ impl ModelObject {
                 let color = attrs.color.unwrap_or([0x24, 0x30, 0x40]);
                 let poly = tessellate_curve(&c.data, opts);
                 RenderItem::from_curve(display_name, poly, color)
+                    .with_id(obj_id)
                     .with_material(attrs.metallic, attrs.roughness)
             }
             Self::Surface(s) => {
+                let faces = std::slice::from_ref(s);
                 let disp_tol = if s.is_trimmed() {
                     tol
                 } else {
@@ -713,47 +717,87 @@ impl ModelObject {
                     max_divisions: None,
                 };
                 let color = attrs.color.unwrap_or([0x8C, 0x9E, 0xB2]);
-                let mesh = tessellate_surface(&s.data, s.trim.as_ref(), opts);
-                let edge_polylines = display_brep_edges(std::slice::from_ref(s), tol);
+                let mut mesh = tessellate_surface(&s.data, s.trim.as_ref(), opts);
+                let (closed, signs, edge_polylines, typed_edges, uv_polylines, face_labels) =
+                    extract_brep_diagnostics(faces, tol);
+                if signs[0] < 0.0 {
+                    flip_mesh_normals(&mut mesh);
+                }
                 RenderItem::from_mesh(display_name, mesh, color)
+                    .with_id(obj_id)
                     .with_material(attrs.metallic, attrs.roughness)
                     .with_edges(edge_polylines)
+                    .with_diagnostics(closed, typed_edges, uv_polylines, face_labels)
             }
             Self::PolySurface(p) => {
                 let color = attrs.color.unwrap_or([0x8C, 0x9E, 0xB2]);
+                let (closed, signs, edge_polylines, typed_edges, uv_polylines, face_labels) =
+                    extract_brep_diagnostics(&p.surfaces, tol);
                 let meshes: Vec<MeshData> = p
                     .surfaces
                     .iter()
-                    .map(|s| {
+                    .enumerate()
+                    .map(|(fi, s)| {
                         let disp_tol = if s.is_trimmed() {
                             tol
                         } else {
                             (default_tolerance(&s.points()) * 0.1).max(tol)
                         };
-                        tessellate_surface(
+                        let mut m = tessellate_surface(
                             &s.data,
                             s.trim.as_ref(),
                             TessellateOptions {
                                 tolerance: Some(disp_tol),
                                 max_divisions: None,
                             },
-                        )
+                        );
+                        if signs.get(fi).copied().unwrap_or(1.0) < 0.0 {
+                            flip_mesh_normals(&mut m);
+                        }
+                        m
                     })
                     .collect();
                 let mesh = MeshData::merge(&meshes);
-                let edge_polylines = display_brep_edges(&p.surfaces, tol);
                 RenderItem::from_mesh(display_name, mesh, color)
+                    .with_id(obj_id)
                     .with_material(attrs.metallic, attrs.roughness)
                     .with_edges(edge_polylines)
+                    .with_diagnostics(closed, typed_edges, uv_polylines, face_labels)
             }
         }
     }
 }
 
-fn display_brep_edges(faces: &[NurbsSurface], tol: f64) -> Vec<Vec<Vec3>> {
-    let mut out = Vec::new();
-    for e in brep_edges(faces, tol) {
-        if e.kind == EdgeKind::Seam || e.points.len() < 2 {
+fn flip_mesh_normals(mesh: &mut MeshData) {
+    for n in &mut mesh.normals {
+        *n = -*n;
+    }
+}
+
+type BrepDiagTuple = (
+    bool,
+    Vec<f64>,
+    Vec<Vec<Vec3>>,
+    Vec<TypedEdgePolyline>,
+    Vec<Vec<Vec3>>,
+    Vec<FaceLabel3D>,
+);
+
+fn extract_brep_diagnostics(faces: &[NurbsSurface], tol: f64) -> BrepDiagTuple {
+    let closed = is_closed_solid(faces, tol);
+    let signs = if closed {
+        outward_signs(faces, faces)
+    } else {
+        vec![1.0; faces.len()]
+    };
+
+    // 1. Canonical B-Rep edges classified into Sharp / Tangent / Seam / Naked / NonManifold.
+    let raw_edges = brep_edges(faces, tol);
+    let mut studio_edges = Vec::with_capacity(raw_edges.len());
+    let mut typed_edges = Vec::with_capacity(raw_edges.len());
+
+    for (edge_index, e) in raw_edges.into_iter().enumerate() {
+        if e.points.len() < 2 {
             continue;
         }
         let mut pts = e.points;
@@ -761,7 +805,214 @@ fn display_brep_edges(faces: &[NurbsSurface], tol: f64) -> Vec<Vec<Vec3>> {
             let first = pts[0];
             pts.push(first);
         }
-        out.push(pts);
+
+        let role = match e.kind {
+            EdgeKind::Naked => EdgeRole::Naked,
+            EdgeKind::Seam => EdgeRole::Seam,
+            EdgeKind::Mated => {
+                if e.faces.len() > 2 {
+                    EdgeRole::NonManifold
+                } else if e.faces.len() == 2 && e.faces[0] < faces.len() && e.faces[1] < faces.len()
+                {
+                    let (f0, f1) = (e.faces[0], e.faces[1]);
+                    let mid = polyline_midpoint(&pts);
+                    let uv0 = surface_closest_param(&faces[f0].data, mid);
+                    let uv1 = surface_closest_param(&faces[f1].data, mid);
+                    let n0 = scale(faces[f0].normal_at(uv0[0], uv0[1]), signs[f0]);
+                    let n1 = scale(faces[f1].normal_at(uv1[0], uv1[1]), signs[f1]);
+                    let cos_ang = dot(n0, n1);
+                    if !closed && f0 != f1 && cos_ang < -0.96 {
+                        EdgeRole::NonManifold
+                    } else if cos_ang >= 0.978 {
+                        EdgeRole::Tangent
+                    } else {
+                        EdgeRole::Sharp
+                    }
+                } else {
+                    EdgeRole::Sharp
+                }
+            }
+        };
+
+        if role != EdgeRole::Seam {
+            studio_edges.push(pts.clone());
+        }
+        typed_edges.push(TypedEdgePolyline {
+            edge_index,
+            role,
+            points: pts,
+        });
     }
-    out
+
+    // 2. Trimmed interior NURBS (u, v) isoparametric curves.
+    let k_iso = if faces.len() > 36 {
+        1usize
+    } else if faces.len() > 16 {
+        2usize
+    } else {
+        3usize
+    };
+    let steps = 36usize;
+    let mut uv_polylines = Vec::new();
+
+    for f in faces {
+        let [u0, u1] = f.domain_u();
+        let [v0, v1] = f.domain_v();
+        if (u1 - u0).abs() <= 1e-12 || (v1 - v0).abs() <= 1e-12 {
+            continue;
+        }
+        let reg = if f.is_trimmed() {
+            Some(face_region(f))
+        } else {
+            None
+        };
+
+        // Constant-u isocurves
+        for iu in 1..=k_iso {
+            let u = u0 + (u1 - u0) * (iu as f64 / (k_iso + 1) as f64);
+            collect_trimmed_isocurve(
+                f,
+                reg.as_ref(),
+                steps,
+                |t| [u, v0 + (v1 - v0) * t],
+                &mut uv_polylines,
+            );
+        }
+        // Constant-v isocurves
+        for iv in 1..=k_iso {
+            let v = v0 + (v1 - v0) * (iv as f64 / (k_iso + 1) as f64);
+            collect_trimmed_isocurve(
+                f,
+                reg.as_ref(),
+                steps,
+                |t| [u0 + (u1 - u0) * t, v],
+                &mut uv_polylines,
+            );
+        }
+    }
+
+    // 3. Canonical [F0..Fn] face interior sample labels (with multi-azimuth UV candidates so
+    //    360° revolved cylinders/fillets and holed trimmed decks always expose a camera-facing sample).
+    let face_labels: Vec<FaceLabel3D> = faces
+        .iter()
+        .enumerate()
+        .map(|(fi, f)| {
+            let sign = signs[fi];
+            let (pt, raw_n, _uv) = face_sample(f);
+            let primary_n = scale(raw_n, sign);
+            let [u0, u1] = f.domain_u();
+            let [v0, v1] = f.domain_v();
+            let reg = if f.is_trimmed() {
+                Some(face_region(f))
+            } else {
+                None
+            };
+            let mut candidates = Vec::with_capacity(13);
+            for &uf in &[0.14, 0.38, 0.62, 0.86] {
+                for &vf in &[0.26, 0.50, 0.74] {
+                    let u = u0 + (u1 - u0) * uf;
+                    let v = v0 + (v1 - v0) * vf;
+                    if reg.as_ref().is_none_or(|r| point_in_region([u, v], r)) {
+                        let c_pt = f.point_at(u, v);
+                        let c_n = scale(f.normal_at(u, v), sign);
+                        candidates.push((c_pt, c_n));
+                    }
+                }
+            }
+            candidates.push((pt, primary_n));
+            FaceLabel3D {
+                face_index: fi,
+                point: pt,
+                normal: primary_n,
+                candidates,
+            }
+        })
+        .collect();
+
+    (
+        closed,
+        signs,
+        studio_edges,
+        typed_edges,
+        uv_polylines,
+        face_labels,
+    )
+}
+
+fn polyline_midpoint(pts: &[Vec3]) -> Vec3 {
+    if pts.is_empty() {
+        return [0.0; 3];
+    }
+    if pts.len() == 2 {
+        return scale(add(pts[0], pts[1]), 0.5);
+    }
+    pts[pts.len() / 2]
+}
+
+fn collect_trimmed_isocurve<F>(
+    face: &NurbsSurface,
+    reg: Option<&Region>,
+    steps: usize,
+    uv_at: F,
+    out: &mut Vec<Vec<Vec3>>,
+) where
+    F: Fn(f64) -> Vec2,
+{
+    let inside = |uv: Vec2| -> bool {
+        match reg {
+            None => true,
+            Some(r) => point_in_region(uv, r),
+        }
+    };
+
+    let mut cur: Vec<Vec3> = Vec::new();
+    let mut prev_t = 0.0;
+    let prev_uv = uv_at(0.0);
+    let mut prev_in = inside(prev_uv);
+    if prev_in {
+        cur.push(face.point_at(prev_uv[0], prev_uv[1]));
+    }
+
+    for k in 1..=steps {
+        let t = k as f64 / steps as f64;
+        let uv = uv_at(t);
+        let is_in = inside(uv);
+
+        if prev_in != is_in {
+            // 6-step binary search for crisp trim boundary endpoint
+            let (mut lo_t, mut hi_t) = if prev_in { (prev_t, t) } else { (t, prev_t) };
+            for _ in 0..6 {
+                let mid_t = 0.5 * (lo_t + hi_t);
+                if inside(uv_at(mid_t)) {
+                    lo_t = mid_t;
+                } else {
+                    hi_t = mid_t;
+                }
+            }
+            let b_uv = uv_at(lo_t);
+            let b_pt = face.point_at(b_uv[0], b_uv[1]);
+            if prev_in {
+                cur.push(b_pt);
+                if cur.len() >= 2 {
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            } else {
+                cur.clear();
+                cur.push(b_pt);
+            }
+        }
+
+        if is_in {
+            cur.push(face.point_at(uv[0], uv[1]));
+        }
+
+        prev_t = t;
+        prev_in = is_in;
+    }
+
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
 }
