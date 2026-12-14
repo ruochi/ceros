@@ -61,10 +61,10 @@ flange_prof = rs.AddRoundedRect(flange_plane, 42.0, 42.0, 5.5, centered=True)
 cartridge = rs.ExtrudeSolid(flange_prof, [0.0, -4.0, 0.0])
 rs.DeleteObject(flange_prof)
 
-# Grow central bearing barrel outward (-Y) by 7.0 mm, drill D10mm shaft thru-hole + bore 608 bearing seat (D=22.0 x 7.0 mm)
+# Grow central bearing barrel outward (-Y) by 7.0 mm, bore 608 bearing seat (D=22.0 x 7.0 mm), then drill D10mm shaft thru-hole
 rs.AddBoss(cartridge, "front", diameter=27.5, height=7.0, at=[0.0, -4.0, 31.0])
-rs.AddHole(cartridge, "front", at=[0.0, -11.0, 31.0], spec=10.0, depth="through")
 rs.AddPocket(cartridge, "front", diameter=22.0, depth=7.0, at=[0.0, -11.0, 31.0])
+rs.AddHole(cartridge, "front", at=[0.0, -11.0, 31.0], spec=10.0, depth="through")
 
 # 4x M3 90-deg flat-head countersink holes aligned coaxially with the NEMA-17 bracket holes
 ear_pts = [
