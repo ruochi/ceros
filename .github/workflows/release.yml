@@ -109,7 +109,7 @@ jobs:
         run: |
           mkdir -p dist
           cd npm
-          PKG_TGZ="$(npm pack --silent)"
+          PKG_TGZ="$(npm pack --ignore-scripts --silent | tail -n 1)"
           mv "$PKG_TGZ" ../dist/ceros-npm-wasm.tgz
           cp wasm/ceros_wasm.wasm ../dist/ceros_wasm.wasm
 
