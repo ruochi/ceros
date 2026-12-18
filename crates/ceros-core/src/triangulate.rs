@@ -311,6 +311,12 @@ fn eliminate_holes(
             .x
             .partial_cmp(&nodes[b].x)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                nodes[a]
+                    .y
+                    .partial_cmp(&nodes[b].y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
     for h in queue {
         outer = eliminate_hole(nodes, h, outer);

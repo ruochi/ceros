@@ -24,23 +24,26 @@ Case: `rs.AddLoftSrf` == `rs.addLoftSrf` == `rs.add_loft_srf`. Single-item retur
 - `rs.AddThread(origin_or_plane, major_r, pitch, height, internal=False)` — closed ISO-metric 60° helical thread solid
 
 ## Mechanical Features, Booleans, Fillets & Shelling
-- `face` selector accepts `"top"`, `"bottom"`, `"front"`, `"back"`, `"left"`, `"right"`, `"F0".."Fn"` badge, index `0`, or `[x,y,z]`; `at` accepts `[u,v]` on face or `[x,y,z]` (or list `[[u1,v1],...]`)
-- `rs.FacePlane(solid, face="top")` | `rs.FastenerSpec("M4")` (`M1.6..M20` clearance/cbore/csink/tap_drill/hex_flats)
-- `rs.AddHole(solid, face="top", at=[0,0], spec="M4"|diam, depth="through"|mm, kind="clearance"|"counterbore"|"countersink"|"tap_drill"|"threaded"|"hex_nut")` (aliases: `AddCounterboreHole`, `AddCountersinkHole`, `AddTappedHole`, `AddHexNutHole`)
-- `rs.AddSlot(solid, face="top", start=[-10,0], end=[10,0], width="M4"|mm, depth="through"|mm)` — stadium adjustment slot
-- `rs.AddPocket(solid, face="top", profile=crv?, diameter=?, width=?, height=?, radius=0, at=[0,0], depth="through"|mm)`
-- `rs.AddBoss(solid, face="top", profile=crv?, diameter=?, width=?, length=?, radius=0, at=[0,0], height=mm)`
-- `rs.AddRib(solid, p0, p1, thickness=3.0, up=[0,0,1])` — welds triangular structural gusset rib into junction
+- `face`: `"top"|"bottom"|"front"|"back"|"left"|"right"|"F0".."Fn"|0|[x,y,z]`; `at`: `[u,v]` or `[x,y,z]` (or list)
+- `rs.FacePlane(solid, face="top")` | `rs.FastenerSpec("M4")` (`M1.6..M20`)
+- `rs.PrintProfile(process="fdm"|"sla"|"cnc", nozzle=0.4, layer=0.2)` (`fit="exact"|"press"|"clearance"|"free"|"print_in_place"`)
+- `rs.AddHole(solid, face="top", at=[0,0], spec="M4"|d, depth="through"|mm, kind="clearance"|"counterbore"|"countersink"|"tap_drill"|"threaded"|"hex_nut"|"captive_nut"|"heat_set", fit=?, teardrop=False, sacrificial_bridge=False, side_slot=False, slot_dir=?)`
+- `rs.AddSlot(solid, face="top", start=[-10,0], end=[10,0], width="M4"|mm, depth="through"|mm, fit=?)`
+- `rs.AddPocket(solid, face="top", profile=crv?, diameter=?, width=?, height=?, radius=0, at=[0,0], depth="through"|mm, fit=?)`
+- `rs.AddBoss(solid, face="top", profile=crv?, diameter=?, width=?, length=?, radius=0, at=[0,0], height=mm, fit=?)`
+- `rs.AddRib(solid, p0, p1, thickness=3.0, up=[0,0,1])` | `rs.AddSnapFit(solid=None, face="top", at=[0,0], width=8, height=12, thickness=1.8, overhang=1.2, dir=[1,0])`
+- `rs.AddMount(kind, **kw)` — `"gridfinity"`(`ux,uy,magnet_holes,screw_holes`), `"skadis"`(`hooks,spacing,backplate`), `"gopro"`(`prongs,height`), `"vesa"`(`size,thickness`), `"extrusion2020"`(`length`), `"din35"`(`width`)
+- `rs.OrientForPrint(obj_ids=None, overhang_deg=45.0)` | `rs.CheckPrintability(overhang_deg=45.0)`
 - `rs.PolarPattern(obj, count, angle=360, center=[0,0,0], axis=[0,0,1], union_to=?, subtract_from=?)` | `rs.LinearPattern(obj, dir, count, spacing?)` | `rs.GridPattern(obj, nx, ny, sx, sy, plane?, centered=False)`
 - `rs.CapPlanarHoles(srf)` | `rs.BooleanUnion([a, b, ...])` | `rs.BooleanDifference(a, b)` | `rs.BooleanIntersection(a, b)` | `rs.SplitBrep(brep, cutter)` | `rs.TrimBrep(obj, cutter_or_plane)` | `rs.JoinSurfaces(objs)`
-- `rs.FilletEdges(solid, edges, r)` & `rs.ChamferEdges(solid, edges, dist)` — `edges`: `"top"`, `"bottom"`, `"vertical"`, `"horizontal"`, `"top_rim"`, `"bottom_rim"`, `"convex"`, `"concave"`, `"E0".."En"`, `None` (all), index `0`, or `[[x,y,z]]`
+- `rs.FilletEdges(solid, edges, r)` & `rs.ChamferEdges(solid, edges, dist)` — `edges`: `"top"|"bottom"|"vertical"|"horizontal"|"top_rim"|"bottom_rim"|"convex"|"concave"|"E0".."En"|None|0|[[x,y,z]]`
 - `rs.Shell(solid, open_faces, thickness)` | `rs.OffsetSurface(srf, dist, create_solid=True)`
 
 ## Transforms, Placement, Measure & Styling
 - `rs.MoveObject(o, [dx,dy,dz])` | `rs.CopyObject(o, [dx,dy,dz])` | `rs.RotateObject(o, center, deg, axis=[0,0,1], copy=False)`
 - `rs.ScaleObject(o, origin, [sx,sy,sz])` | `rs.MirrorObject(o, p0, p1, copy=False)` | `rs.PlaceOn(moving, target, "top", offset=0)`
 - `rs.SurfaceArea(o)` | `rs.SurfaceVolume(o)` | `rs.SurfaceVolumeCentroid(o)` | `rs.ObjectDistance(a, b)` | `rs.BoundingBox(o)`
-- `rs.ObjectName(o, "part")` | `rs.ObjectColor(o, "steel" | "#4E7FA8" | [r,g,b])` | `rs.ObjectMaterial(o, metallic=0.8, roughness=0.25)`
+- `rs.ObjectName(o, "part")` | `rs.ObjectLayer(o, "mounts")` | `rs.ObjectColor(o, "steel" | "#4E7FA8" | [r,g,b])` | `rs.ObjectMaterial(o, metallic=0.8, roughness=0.25)` | `rs.AddAnchor(name, pt, label?)`
 - `rs.DeleteObject(o)` | `rs.AllObjects()` | `rs.WorldXYPlane()` / `WorldYZPlane()` / `WorldZXPlane()` / `PlaneFromNormal(o, n)`
 
 ## AI Visual Diagnostics (`ceros debug`, `--style`, MCP `views`/`style`)

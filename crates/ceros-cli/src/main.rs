@@ -57,6 +57,8 @@ EVAL / IMPORT / EXPORT OPTIONS:
       --title <TITLE>     Product / blueprint title
       --id <ID_OR_NAME>   Target specific object ID or name (for inspect)
       --lint              Include craftsmanship & assembly contact-graph lint report
+      --dfm <MODE>        Run 3D-printing DFM printability audit (e.g. --dfm fdm; implies --lint)
+      --teardown          Include assembly explode-vector & DFM teardown contract (for inspect)
       --json              Emit machine-readable JSON output
   -h, --help              Print help
   -V, --version           Print version
@@ -122,6 +124,8 @@ struct CliOpts {
     title: Option<String>,
     target_id: Option<String>,
     lint: bool,
+    dfm: Option<String>,
+    teardown: bool,
     json: bool,
 }
 
@@ -239,6 +243,15 @@ impl CliOpts {
                 "--title" => opts.title = Some(next_val(&mut i, a)?),
                 "--id" => opts.target_id = Some(next_val(&mut i, a)?),
                 "--lint" => opts.lint = true,
+                "--dfm" => {
+                    let mode = next_val(&mut i, a)?.trim().to_ascii_lowercase();
+                    if mode != "fdm" {
+                        return Err(format!("Unsupported --dfm mode \"{mode}\". Supported: fdm."));
+                    }
+                    opts.dfm = Some(mode);
+                    opts.lint = true;
+                }
+                "--teardown" => opts.teardown = true,
                 "--json" => opts.json = true,
                 "-" => opts.script_path = Some("-".to_string()),
                 flag if flag.starts_with('-') => {
@@ -449,9 +462,14 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    let dfm_report = if opts.dfm.as_deref() == Some("fdm") {
+        Some(session.doc.check_printability(45.0))
+    } else {
+        None
+    };
 
     if opts.json {
-        let out = json!({
+        let mut out = json!({
             "ok": true,
             "created": run.created,
             "deleted": run.deleted,
@@ -461,6 +479,9 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
             "exports": exports,
             "lint": lint_report,
         });
+        if let Some(dfm) = &dfm_report {
+            out["dfm"] = json!(dfm);
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
@@ -486,6 +507,15 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         }
         if let Some(rep) = &lint_report {
             println!("lint: {}", rep.summary);
+        }
+        if let Some(dfm) = &dfm_report {
+            println!(
+                "dfm[fdm]: {} (bed_contact={:.1} mm², overhang_ratio={:.3}, warnings={})",
+                if dfm.pass { "PASS" } else { "WARN" },
+                dfm.total_bed_contact_mm2,
+                dfm.total_overhang_ratio,
+                dfm.warnings.len()
+            );
         }
     }
     Ok(())
@@ -604,10 +634,22 @@ fn cmd_lint(args: &[String]) -> Result<(), String> {
     let opts = CliOpts::parse(args)?;
     let (session, _, _) = eval_into_session(&opts)?;
     let report = session.doc.lint();
+    let dfm = if opts.dfm.as_deref() == Some("fdm") {
+        Some(session.doc.check_printability(45.0))
+    } else {
+        None
+    };
     if opts.json {
+        let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        if let (Some(map), Some(dfm_rep)) = (val.as_object_mut(), &dfm) {
+            map.insert(
+                "dfm".to_string(),
+                serde_json::to_value(dfm_rep).map_err(|e| e.to_string())?,
+            );
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
         );
     } else {
         println!("{}", report.summary);
@@ -630,6 +672,19 @@ fn cmd_lint(args: &[String]) -> Result<(), String> {
                 println!("      note: {note}");
             }
         }
+        if let Some(dfm_rep) = &dfm {
+            println!(
+                "DFM [FDM]: {} (bed_contact={:.2} mm², overhang_ratio={:.4}, max_overhang={:.1}°, com_stable={})",
+                if dfm_rep.pass { "PASS" } else { "WARN" },
+                dfm_rep.total_bed_contact_mm2,
+                dfm_rep.total_overhang_ratio,
+                dfm_rep.max_overhang_deg,
+                dfm_rep.com_stable
+            );
+            for w in &dfm_rep.warnings {
+                println!("  ! dfm: {w}");
+            }
+        }
     }
     if !report.ok {
         return Err(format!("Lint failed with {} error(s).", report.error_count));
@@ -645,6 +700,13 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
             .doc
             .inspect_object(id)
             .map_err(|e| e.to_string())?
+    } else if opts.teardown || opts.json {
+        let teardown = session.doc.teardown(opts.unit).map_err(|e| e.to_string())?;
+        json!({
+            "tolerance": session.doc.tolerance(),
+            "objects": session.doc.list_objects(),
+            "teardown": teardown,
+        })
     } else {
         json!({
             "tolerance": session.doc.tolerance(),

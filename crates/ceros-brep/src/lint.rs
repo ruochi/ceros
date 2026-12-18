@@ -14,11 +14,12 @@ use ceros_core::vec::{add, cross, dot, length, normalize, scale, sub, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::brep::{
-    face_intersections, face_samples, naked_edges, outward_signs, point_in_solid, solid_mesh,
-    split_face, SolidMesh,
+    face_intersections, face_samples, fit_plane, is_closed_solid, naked_edges, outward_signs,
+    point_in_solid, solid_mesh, split_face, SolidMesh,
 };
 use crate::closest::{faces_probe, minimum_distance, FacesProbe, ObjectProbe};
 use crate::objects::{ModelObject, NurbsSurface};
+use crate::render::RenderItem;
 
 /// Per-object craftsmanship & manifold audit record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -860,5 +861,695 @@ fn ray_triangle_hit(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<
         Some(t)
     } else {
         None
+    }
+}
+
+// ============================================================================
+// 3D-Printing (FDM) Printability DFM Lint & Auto-Orientation Solver
+// ============================================================================
+
+/// Per-part FDM printability audit metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartDfmReport {
+    pub id: String,
+    pub name: String,
+    pub total_area_mm2: f64,
+    pub bed_contact_area_mm2: f64,
+    pub overhang_area_mm2: f64,
+    pub overhang_ratio: f64,
+    pub max_overhang_deg: f64,
+    pub center_of_mass: Vec3,
+    pub com_stable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wall_mm: Option<f64>,
+    pub warnings: Vec<String>,
+}
+
+/// Complete scene/assembly FDM 3D-printing DFM report (`check_printability_fdm`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DfmReport {
+    pub pass: bool,
+    pub process: String,
+    pub nozzle_mm: f64,
+    pub overhang_threshold_deg: f64,
+    pub global_min_z: f64,
+    pub total_area_mm2: f64,
+    pub total_bed_contact_mm2: f64,
+    pub total_overhang_area_mm2: f64,
+    pub total_overhang_ratio: f64,
+    pub max_overhang_deg: f64,
+    pub com_stable: bool,
+    pub parts: Vec<PartDfmReport>,
+    pub warnings: Vec<String>,
+}
+
+/// Result of [`orient_object_for_print`] (`rs.OrientForPrint`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrientPrintResult {
+    pub rotation_deg: f64,
+    pub rotation_axis: Vec3,
+    pub bed_contact_mm2: f64,
+    pub overhang_ratio: f64,
+}
+
+#[inline]
+fn round3(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn round4(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 10000.0).round() / 10000.0
+    } else {
+        0.0
+    }
+}
+
+/// 2D cross product `(b - a) x (c - a)` for convex hull & point-in-hull stability check.
+#[inline]
+fn cross_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn convex_hull_2d(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let mut sorted = pts.to_vec();
+    sorted.sort_by(|a, b| {
+        a[0].partial_cmp(&b[0])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a[1].partial_cmp(&b[1]).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    sorted.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+    if sorted.len() <= 2 {
+        return sorted;
+    }
+
+    let mut lower: Vec<[f64; 2]> = Vec::new();
+    for &p in &sorted {
+        while lower.len() >= 2 && cross_2d(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<[f64; 2]> = Vec::new();
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2 && cross_2d(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Check if 2D point `p` lies inside (or within `margin` mm of) a CCW convex polygon `hull`.
+fn point_in_convex_hull_2d(p: [f64; 2], hull: &[[f64; 2]], margin: f64) -> bool {
+    if hull.is_empty() {
+        return false;
+    }
+    if hull.len() == 1 {
+        let dx = p[0] - hull[0][0];
+        let dy = p[1] - hull[0][1];
+        return (dx * dx + dy * dy).sqrt() <= margin;
+    }
+    if hull.len() == 2 {
+        let a = hull[0];
+        let b = hull[1];
+        let ab = [b[0] - a[0], b[1] - a[1]];
+        let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+        let t = if len2 > 1e-12 {
+            (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let proj = [a[0] + ab[0] * t, a[1] + ab[1] * t];
+        let dx = p[0] - proj[0];
+        let dy = p[1] - proj[1];
+        return (dx * dx + dy * dy).sqrt() <= margin;
+    }
+    for i in 0..hull.len() {
+        let a = hull[i];
+        let b = hull[(i + 1) % hull.len()];
+        let edge_len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1e-9);
+        let signed_dist = cross_2d(a, b, p) / edge_len;
+        if signed_dist < -margin {
+            return false;
+        }
+    }
+    true
+}
+
+/// Analyze `items` for FDM 3D-printing manufacturability (`bed_contact`, COM stability, unsupported overhangs, wall thickness).
+pub fn check_printability_fdm(
+    items: &[RenderItem],
+    nozzle_mm: f64,
+    overhang_deg: f64,
+) -> DfmReport {
+    check_printability_fdm_with_lint(items, nozzle_mm, overhang_deg, None)
+}
+
+/// Analyze `items` for FDM 3D-printing manufacturability, incorporating `min_wall` from `lint` when available.
+pub fn check_printability_fdm_with_lint(
+    items: &[RenderItem],
+    nozzle_mm: f64,
+    overhang_deg: f64,
+    lint: Option<&LintReport>,
+) -> DfmReport {
+    let nozzle = if nozzle_mm.is_finite() && nozzle_mm > 0.05 {
+        nozzle_mm
+    } else {
+        0.4
+    };
+    let ov_deg = if overhang_deg.is_finite() && overhang_deg > 1.0 {
+        overhang_deg.clamp(5.0, 89.0)
+    } else {
+        45.0
+    };
+    // Small 0.005 cosine cushion (~0.4°) so exact 45.0° self-supporting chamfers/teardrops pass cleanly.
+    let nz_thresh = -(ov_deg.to_radians().cos()) - 0.005;
+    let min_wall_limit = 2.0 * nozzle;
+
+    let mut global_min_z = f64::INFINITY;
+    for item in items {
+        if let Some(mesh) = &item.mesh {
+            for c in mesh.positions.chunks_exact(3) {
+                let z = c[2] as f64;
+                if z.is_finite() {
+                    global_min_z = global_min_z.min(z);
+                }
+            }
+        }
+    }
+    if !global_min_z.is_finite() {
+        return DfmReport {
+            pass: true,
+            process: "fdm".to_string(),
+            nozzle_mm: nozzle,
+            overhang_threshold_deg: ov_deg,
+            global_min_z: 0.0,
+            total_area_mm2: 0.0,
+            total_bed_contact_mm2: 0.0,
+            total_overhang_area_mm2: 0.0,
+            total_overhang_ratio: 0.0,
+            max_overhang_deg: 0.0,
+            com_stable: true,
+            parts: Vec::new(),
+            warnings: Vec::new(),
+        };
+    }
+
+    let bed_z_band = global_min_z + 0.08;
+    let ov_z_floor = global_min_z + 0.25;
+
+    let mut parts_out = Vec::new();
+    let mut warnings = Vec::new();
+    let mut total_area = 0.0_f64;
+    let mut total_bed_contact = 0.0_f64;
+    let mut total_overhang = 0.0_f64;
+    let mut scene_max_ov_deg = 0.0_f64;
+    let mut global_bed_pts: Vec<[f64; 2]> = Vec::new();
+    let mut global_vol_sum = 0.0_f64;
+    let mut global_com_weighted = [0.0_f64; 3];
+    let mut global_area_com_weighted = [0.0_f64; 3];
+    let mut thin_wall_fail = false;
+
+    for (idx, item) in items.iter().enumerate() {
+        let Some(mesh) = &item.mesh else {
+            continue;
+        };
+        let nv = mesh.vertex_count();
+        if nv == 0 || mesh.indices.len() < 3 {
+            continue;
+        }
+        let part_name = if item.name.trim().is_empty() {
+            format!("part_{idx}")
+        } else {
+            item.name.trim().to_string()
+        };
+        let part_id = if item.id.is_empty() {
+            part_name.clone()
+        } else {
+            item.id.clone()
+        };
+
+        let mut p_area = 0.0_f64;
+        let mut p_bed = 0.0_f64;
+        let mut p_ov = 0.0_f64;
+        let mut p_max_ov_deg = 0.0_f64;
+        let mut p_min_z = f64::INFINITY;
+        let mut p_bed_pts: Vec<[f64; 2]> = Vec::new();
+        let mut p_vol = 0.0_f64;
+        let mut p_vol_com = [0.0_f64; 3];
+        let mut p_area_com = [0.0_f64; 3];
+
+        let has_vnorms = mesh.normals.len() == mesh.positions.len();
+
+        for tri in mesh.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let a = [
+                mesh.positions[i0 * 3] as f64,
+                mesh.positions[i0 * 3 + 1] as f64,
+                mesh.positions[i0 * 3 + 2] as f64,
+            ];
+            let mut b = [
+                mesh.positions[i1 * 3] as f64,
+                mesh.positions[i1 * 3 + 1] as f64,
+                mesh.positions[i1 * 3 + 2] as f64,
+            ];
+            let mut c = [
+                mesh.positions[i2 * 3] as f64,
+                mesh.positions[i2 * 3 + 1] as f64,
+                mesh.positions[i2 * 3 + 2] as f64,
+            ];
+            p_min_z = p_min_z.min(a[2]).min(b[2]).min(c[2]);
+
+            let cr = cross(sub(b, a), sub(c, a));
+            let len_cr = length(cr);
+            if !(len_cr > 1e-12 && len_cr.is_finite()) {
+                continue;
+            }
+            let tri_area = 0.5 * len_cr;
+            let mut out_n = scale(cr, 1.0 / len_cr);
+
+            if has_vnorms {
+                let vn = [
+                    (mesh.normals[i0 * 3] + mesh.normals[i1 * 3] + mesh.normals[i2 * 3]) as f64,
+                    (mesh.normals[i0 * 3 + 1] + mesh.normals[i1 * 3 + 1] + mesh.normals[i2 * 3 + 1]) as f64,
+                    (mesh.normals[i0 * 3 + 2] + mesh.normals[i1 * 3 + 2] + mesh.normals[i2 * 3 + 2]) as f64,
+                ];
+                if dot(out_n, vn) < 0.0 {
+                    out_n = scale(out_n, -1.0);
+                    std::mem::swap(&mut b, &mut c);
+                }
+            }
+
+            p_area += tri_area;
+            let tri_cent = [
+                (a[0] + b[0] + c[0]) / 3.0,
+                (a[1] + b[1] + c[1]) / 3.0,
+                (a[2] + b[2] + c[2]) / 3.0,
+            ];
+            p_area_com = add(p_area_com, scale(tri_cent, tri_area));
+
+            let tet_vol = dot(a, cross(b, c)) / 6.0;
+            p_vol += tet_vol;
+            let tet_cent = [
+                0.25 * (a[0] + b[0] + c[0]),
+                0.25 * (a[1] + b[1] + c[1]),
+                0.25 * (a[2] + b[2] + c[2]),
+            ];
+            p_vol_com = add(p_vol_com, scale(tet_cent, tet_vol));
+
+            if a[2] <= bed_z_band && b[2] <= bed_z_band && c[2] <= bed_z_band && out_n[2] < -0.85 {
+                p_bed += tri_area;
+                p_bed_pts.push([a[0], a[1]]);
+                p_bed_pts.push([b[0], b[1]]);
+                p_bed_pts.push([c[0], c[1]]);
+            } else if a[2].max(b[2]).max(c[2]) > ov_z_floor && out_n[2] < -1e-4 {
+                let deg = (-out_n[2]).clamp(0.0, 1.0).asin().to_degrees();
+                p_max_ov_deg = p_max_ov_deg.max(deg);
+                if out_n[2] < nz_thresh {
+                    p_ov += tri_area;
+                }
+            }
+        }
+
+        let com = if p_vol.abs() > 1e-6 {
+            scale(p_vol_com, 1.0 / p_vol)
+        } else if p_area > 1e-9 {
+            scale(p_area_com, 1.0 / p_area)
+        } else {
+            [0.0; 3]
+        };
+
+        global_vol_sum += p_vol.abs();
+        global_com_weighted = add(global_com_weighted, scale(com, p_vol.abs()));
+        global_area_com_weighted = add(global_area_com_weighted, p_area_com);
+        global_bed_pts.extend_from_slice(&p_bed_pts);
+
+        let p_hull = convex_hull_2d(&p_bed_pts);
+        let is_elevated_in_assembly = items.len() > 1 && p_min_z > global_min_z + 0.25;
+        let p_stable = if is_elevated_in_assembly {
+            true
+        } else {
+            p_bed > 0.5 && point_in_convex_hull_2d([com[0], com[1]], &p_hull, 1.0)
+        };
+
+        let ov_ratio = if p_area > 1e-9 { p_ov / p_area } else { 0.0 };
+        let min_wall_mm = lint
+            .and_then(|rep| rep.objects.iter().find(|o| o.id == part_id))
+            .and_then(|o| o.min_wall);
+
+        let mut p_warns = Vec::new();
+        if !is_elevated_in_assembly && p_bed < 1.0 {
+            let msg = format!(
+                "Low build-plate contact area ({p_bed:.2} mm²) on '{part_name}' — risk of bed detachment (consider rs.OrientForPrint or brim)."
+            );
+            p_warns.push(msg.clone());
+            warnings.push(msg);
+        } else if !p_stable {
+            let msg = format!(
+                "Center of mass XY [{:.1}, {:.1}] of '{part_name}' projects outside its build-plate footprint — tipping risk.",
+                com[0], com[1]
+            );
+            p_warns.push(msg.clone());
+            warnings.push(msg);
+        }
+        if ov_ratio > 0.05 {
+            let msg = format!(
+                "Unsupported overhang on '{part_name}': {:.1}% of surface ({p_ov:.1} mm²) exceeds {ov_deg:.0}° (max {p_max_ov_deg:.1}°).",
+                ov_ratio * 100.0
+            );
+            p_warns.push(msg.clone());
+            warnings.push(msg);
+        }
+        if let Some(mw) = min_wall_mm {
+            if mw < min_wall_limit {
+                thin_wall_fail = true;
+                let msg = format!(
+                    "Thin wall ({mw:.2} mm < {min_wall_limit:.2} mm = 2×nozzle) on '{part_name}' — under-extrusion / fragile perimeter risk."
+                );
+                p_warns.push(msg.clone());
+                warnings.push(msg);
+            }
+        }
+
+        total_area += p_area;
+        total_bed_contact += p_bed;
+        total_overhang += p_ov;
+        scene_max_ov_deg = scene_max_ov_deg.max(p_max_ov_deg);
+
+        parts_out.push(PartDfmReport {
+            id: part_id,
+            name: part_name,
+            total_area_mm2: round3(p_area),
+            bed_contact_area_mm2: round3(p_bed),
+            overhang_area_mm2: round3(p_ov),
+            overhang_ratio: round4(ov_ratio),
+            max_overhang_deg: round3(p_max_ov_deg),
+            center_of_mass: [round3(com[0]), round3(com[1]), round3(com[2])],
+            com_stable: p_stable,
+            min_wall_mm,
+            warnings: p_warns,
+        });
+    }
+
+    let scene_com = if global_vol_sum > 1e-6 {
+        scale(global_com_weighted, 1.0 / global_vol_sum)
+    } else if total_area > 1e-9 {
+        scale(global_area_com_weighted, 1.0 / total_area)
+    } else {
+        [0.0; 3]
+    };
+    let global_hull = convex_hull_2d(&global_bed_pts);
+    let com_stable = parts_out.is_empty()
+        || (total_bed_contact > 0.5
+            && point_in_convex_hull_2d([scene_com[0], scene_com[1]], &global_hull, 1.0)
+            && parts_out.iter().all(|p| p.com_stable));
+
+    let total_ov_ratio = if total_area > 1e-9 {
+        total_overhang / total_area
+    } else {
+        0.0
+    };
+    let pass = parts_out.is_empty()
+        || (total_bed_contact >= 1.0
+            && total_ov_ratio <= 0.05
+            && com_stable
+            && !thin_wall_fail);
+
+    DfmReport {
+        pass,
+        process: "fdm".to_string(),
+        nozzle_mm: nozzle,
+        overhang_threshold_deg: ov_deg,
+        global_min_z: round3(global_min_z),
+        total_area_mm2: round3(total_area),
+        total_bed_contact_mm2: round3(total_bed_contact),
+        total_overhang_area_mm2: round3(total_overhang),
+        total_overhang_ratio: round4(total_ov_ratio),
+        max_overhang_deg: round3(scene_max_ov_deg),
+        com_stable,
+        parts: parts_out,
+        warnings,
+    }
+}
+
+/// Evaluate candidate build orientations (`±X, ±Y, ±Z` + normals of largest planar faces),
+/// apply the optimal rigid rotation + `Z` translation so `min_z = 0.0`, and return [`OrientPrintResult`].
+pub fn orient_object_for_print(
+    obj: &mut ModelObject,
+    overhang_deg: f64,
+    tol: f64,
+) -> OrientPrintResult {
+    let tol = if tol.is_finite() && tol > 0.0 { tol } else { 1e-3 };
+    let ov_deg = if overhang_deg.is_finite() && overhang_deg > 1.0 {
+        overhang_deg.clamp(5.0, 89.0)
+    } else {
+        45.0
+    };
+    let nz_thresh = -(ov_deg.to_radians().cos()) - 0.005;
+
+    let Ok(faces) = obj.faces() else {
+        let (_, lo, _) = obj.bounding_box(tol);
+        if lo[2].is_finite() && lo[2].abs() > 1e-12 {
+            obj.transform(&ceros_core::xform::translation([0.0, 0.0, -lo[2]]));
+        }
+        return OrientPrintResult {
+            rotation_deg: 0.0,
+            rotation_axis: [0.0, 0.0, 1.0],
+            bed_contact_mm2: 0.0,
+            overhang_ratio: 0.0,
+        };
+    };
+
+    let signs = if is_closed_solid(&faces, tol) {
+        outward_signs(&faces, &faces)
+    } else {
+        vec![1.0; faces.len()]
+    };
+
+    let (_, bb_min, bb_max) = obj.bounding_box(tol);
+    let diag = length(sub(bb_max, bb_min)).max(1.0);
+    let opts = TessellateOptions {
+        tolerance: Some((diag * 0.002).max(tol * 2.0)),
+        max_divisions: Some(32),
+    };
+
+    let mut tris: Vec<(Vec3, Vec3, Vec3, Vec3, f64)> = Vec::new();
+    let mut total_area = 0.0_f64;
+    let mut vol_sum = 0.0_f64;
+    let mut vol_com = [0.0_f64; 3];
+    let mut area_com = [0.0_f64; 3];
+    let mut planar_candidates: Vec<(f64, Vec3)> = Vec::new();
+
+    for (fi, f) in faces.iter().enumerate() {
+        let sign = signs.get(fi).copied().unwrap_or(1.0);
+        let m = tessellate_surface(&f.data, f.trim.as_ref(), opts);
+        let nv = m.vertex_count();
+        let mut f_area = 0.0_f64;
+
+        for tri in m.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let a = [
+                m.positions[i0 * 3] as f64,
+                m.positions[i0 * 3 + 1] as f64,
+                m.positions[i0 * 3 + 2] as f64,
+            ];
+            let mut b = [
+                m.positions[i1 * 3] as f64,
+                m.positions[i1 * 3 + 1] as f64,
+                m.positions[i1 * 3 + 2] as f64,
+            ];
+            let mut c = [
+                m.positions[i2 * 3] as f64,
+                m.positions[i2 * 3 + 1] as f64,
+                m.positions[i2 * 3 + 2] as f64,
+            ];
+            let cr = cross(sub(b, a), sub(c, a));
+            let len_cr = length(cr);
+            if !(len_cr > 1e-12 && len_cr.is_finite()) {
+                continue;
+            }
+            let area = 0.5 * len_cr;
+            f_area += area;
+            total_area += area;
+
+            let n0 = [
+                m.normals.get(i0 * 3).copied().unwrap_or(0.0) as f64,
+                m.normals.get(i0 * 3 + 1).copied().unwrap_or(0.0) as f64,
+                m.normals.get(i0 * 3 + 2).copied().unwrap_or(0.0) as f64,
+            ];
+            let mut out_n = scale(cr, sign / len_cr);
+            if length(n0) > 0.5 {
+                let signed_n0 = scale(n0, sign);
+                if dot(out_n, signed_n0) < 0.0 {
+                    out_n = scale(out_n, -1.0);
+                }
+            }
+            if dot(cross(sub(b, a), sub(c, a)), out_n) < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+            }
+
+            let cent = [
+                (a[0] + b[0] + c[0]) / 3.0,
+                (a[1] + b[1] + c[1]) / 3.0,
+                (a[2] + b[2] + c[2]) / 3.0,
+            ];
+            area_com = add(area_com, scale(cent, area));
+            let tet = dot(a, cross(b, c)) / 6.0;
+            vol_sum += tet;
+            vol_com = add(
+                vol_com,
+                scale(
+                    [
+                        0.25 * (a[0] + b[0] + c[0]),
+                        0.25 * (a[1] + b[1] + c[1]),
+                        0.25 * (a[2] + b[2] + c[2]),
+                    ],
+                    tet,
+                ),
+            );
+            tris.push((a, b, c, out_n, area));
+        }
+
+        if f_area > tol * tol * 100.0 {
+            let samples: Vec<Vec3> = face_samples(f, 9).into_iter().map(|(p, _)| p).collect();
+            if samples.len() >= 3 {
+                let (_, _, dev) = fit_plane(&samples);
+                if dev <= tol * 30.0 {
+                    let (_, raw_n, _) = crate::brep::face_sample(f);
+                    let out_n = normalize(scale(raw_n, sign));
+                    if length(out_n) > 0.5 {
+                        planar_candidates.push((f_area, out_n));
+                    }
+                }
+            }
+        }
+    }
+
+    if tris.is_empty() {
+        return OrientPrintResult {
+            rotation_deg: 0.0,
+            rotation_axis: [0.0, 0.0, 1.0],
+            bed_contact_mm2: 0.0,
+            overhang_ratio: 0.0,
+        };
+    }
+
+    let com = if vol_sum.abs() > 1e-6 {
+        scale(vol_com, 1.0 / vol_sum)
+    } else {
+        scale(area_com, 1.0 / total_area.max(1e-9))
+    };
+
+    let mut down_dirs: Vec<Vec3> = vec![
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ];
+    planar_candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_, n) in planar_candidates.into_iter().take(12) {
+        if !down_dirs.iter().any(|&d| dot(d, n) > 0.9995) {
+            down_dirs.push(n);
+        }
+    }
+
+    let mut best_score = f64::INFINITY;
+    let mut best_axis = [0.0, 0.0, 1.0];
+    let mut best_angle_rad = 0.0_f64;
+    let mut best_bed_mm2 = 0.0_f64;
+    let mut best_ov_ratio = 0.0_f64;
+
+    for n_down in down_dirs {
+        let target = [0.0, 0.0, -1.0];
+        let d = dot(n_down, target).clamp(-1.0, 1.0);
+        let (axis, angle_rad) = if d >= 0.999999 {
+            ([0.0, 0.0, 1.0], 0.0)
+        } else if d <= -0.999999 {
+            ([1.0, 0.0, 0.0], std::f64::consts::PI)
+        } else {
+            (normalize(cross(n_down, target)), d.acos())
+        };
+
+        let rot = ceros_core::xform::rotation(angle_rad, axis, com);
+        let rot_pt = |p: Vec3| -> Vec3 { ceros_core::xform::apply_to_point(&rot, p) };
+        let rot_dir = |v: Vec3| -> Vec3 {
+            [
+                rot[0][0] * v[0] + rot[0][1] * v[1] + rot[0][2] * v[2],
+                rot[1][0] * v[0] + rot[1][1] * v[1] + rot[1][2] * v[2],
+                rot[2][0] * v[0] + rot[2][1] * v[1] + rot[2][2] * v[2],
+            ]
+        };
+
+        let mut min_z = f64::INFINITY;
+        for &(a, b, c, _, _) in &tris {
+            min_z = min_z.min(rot_pt(a)[2]).min(rot_pt(b)[2]).min(rot_pt(c)[2]);
+        }
+
+        let mut bed_area = 0.0_f64;
+        let mut ov_area = 0.0_f64;
+        for &(a, b, c, out_n, area) in &tris {
+            let za = rot_pt(a)[2];
+            let zb = rot_pt(b)[2];
+            let zc = rot_pt(c)[2];
+            let rn_z = rot_dir(out_n)[2];
+            if za <= min_z + 0.08 && zb <= min_z + 0.08 && zc <= min_z + 0.08 && rn_z < -0.85 {
+                bed_area += area;
+            } else if za.max(zb).max(zc) > min_z + 0.25 && rn_z < nz_thresh {
+                ov_area += area;
+            }
+        }
+
+        let com_h = (rot_pt(com)[2] - min_z).max(0.0) / diag;
+        let ov_ratio = ov_area / total_area.max(1e-9);
+        let bed_ratio = bed_area / total_area.max(1e-9);
+        let identity_tiebreak = if angle_rad < 1e-6 { 1e-4 } else { 0.0 };
+        let score = ov_ratio * 10.0 - bed_ratio * 2.5 + com_h * 0.35 - identity_tiebreak;
+
+        if score < best_score {
+            best_score = score;
+            best_axis = axis;
+            best_angle_rad = angle_rad;
+            best_bed_mm2 = bed_area;
+            best_ov_ratio = ov_ratio;
+        }
+    }
+
+    if best_angle_rad > 1e-7 {
+        obj.transform(&ceros_core::xform::rotation(best_angle_rad, best_axis, com));
+    }
+    let (_, lo, _) = obj.bounding_box(tol);
+    if lo[2].is_finite() && lo[2].abs() > 1e-12 {
+        obj.transform(&ceros_core::xform::translation([0.0, 0.0, -lo[2]]));
+    }
+
+    OrientPrintResult {
+        rotation_deg: round3(best_angle_rad.to_degrees()),
+        rotation_axis: [
+            round4(best_axis[0]),
+            round4(best_axis[1]),
+            round4(best_axis[2]),
+        ],
+        bed_contact_mm2: round3(best_bed_mm2),
+        overhang_ratio: round4(best_ov_ratio),
     }
 }

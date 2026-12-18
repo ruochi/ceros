@@ -68,6 +68,8 @@ pub struct SceneAnchor3D {
     pub normal: Option<Vec3>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
 }
 
 /// Visual rendering & AI diagnostic style mode.
@@ -167,6 +169,7 @@ impl FromStr for RenderStyle {
 pub struct RenderItem {
     pub id: String,
     pub name: String,
+    pub layer: Option<String>,
     pub color: [u8; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -192,6 +195,7 @@ impl Default for RenderItem {
         Self {
             id: String::new(),
             name: String::new(),
+            layer: None,
             color: [148, 168, 190],
             metallic: 0.12,
             roughness: 0.42,
@@ -244,6 +248,11 @@ impl RenderItem {
 
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
+        self
+    }
+
+    pub fn with_layer(mut self, layer: Option<String>) -> Self {
+        self.layer = layer;
         self
     }
 

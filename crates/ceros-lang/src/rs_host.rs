@@ -6,17 +6,19 @@
 use std::f64::consts::PI;
 
 use ceros_brep::{
-    add_boss, add_rib, boolean_faces, brep_closest_point, cap_planar_holes_faces,
-    chamfer_solid_edges, connected_components, curve_probe, curve_through, cut_holes, cut_pocket,
-    cut_slot, duplicate_edge_curves, extrude_closed_curve_solid, face_intersections, face_region,
-    face_sample, face_workplane, fillet_solid_edges, group_shells, is_closed_solid,
+    add_boss_with_fit, add_rib, add_snap_fit_to_solid, boolean_faces, brep_closest_point,
+    build_mount, build_snap_fit_solid, cap_planar_holes_faces, chamfer_solid_edges,
+    connected_components, curve_probe, curve_through, cut_holes_with_options, cut_pocket_with_fit,
+    cut_slot_with_fit, duplicate_edge_curves, extrude_closed_curve_solid, face_intersections,
+    face_region, face_sample, face_workplane, fillet_solid_edges, group_shells, is_closed_solid,
     iso_fastener_spec, join_polylines, minimum_distance, naked_edges, object_distance,
     object_probe, offset_surface_solid, outward_signs, parse_color_str, planar_faces,
     project_curve_to_faces, regular_polygon_curve, require_closed, rounded_rect_curve,
     section_faces_with_plane, shell_solid, slot_curve_2d, slot_curve_3d, split_brep_faces,
     trim_brep_faces, trim_brep_with_plane, BooleanOp, CutDepth, EdgeSelector, FaceCoord,
-    FaceSelector, HoleDiameterSpec, HoleKind, ModelObject, NurbsCurve, NurbsSurface,
-    ObjectAttributes, ObjectProbe, PolySurface, ProfileSpec,
+    FaceSelector, FitClass, HoleDiameterSpec, HoleKind, HoleOptions, ModelObject, MountSpec,
+    NurbsCurve, NurbsSurface, ObjectAttributes, ObjectProbe, PolySurface, ProcessKind, ProfileSpec,
+    SnapFitParams,
 };
 use ceros_core::arc::{arc_3pt, circle_3pt, make_arc};
 use ceros_core::construct::{
@@ -3167,6 +3169,38 @@ impl RsHost for Document {
                 }
                 Ok(prev)
             }
+            "objectlayer" => {
+                let ref_val = ca.req(0, &["ref", "objectid", "objectids"], name, "ref")?;
+                let new_layer = ca.opt(1, &["layer"]).map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                });
+                if let Value::List(list) = ref_val {
+                    if list.len() != 1 {
+                        let Some(lyr) = new_layer else {
+                            return fail("BAD_ARGS", "objectLayer: pass one object to read its layer.");
+                        };
+                        let ids = resolve_object_id_list(self, ref_val, "objectLayer")?;
+                        for id in &ids {
+                            self.lookup_mut(id).unwrap().attributes_mut().layer = Some(lyr.clone());
+                        }
+                        return Ok(Value::Number(ids.len() as f64));
+                    }
+                }
+                let id = resolve_object_id(self, ref_val, "objectLayer")?;
+                let obj = self.lookup_mut(&id).unwrap();
+                let prev = obj
+                    .attributes()
+                    .layer
+                    .clone()
+                    .map(Value::Str)
+                    .unwrap_or(Value::Null);
+                if let Some(lyr) = new_layer {
+                    obj.attributes_mut().layer = Some(lyr);
+                }
+                Ok(prev)
+            }
             "objectmaterial" => {
                 let ref_val = ca.req(0, &["ref", "objectid", "objectids"], name, "ref")?;
                 let met_opt = ca
@@ -3237,6 +3271,11 @@ impl RsHost for Document {
                     .filter(|v| !matches!(v, Value::Null))
                     .map(|v| to_number(v, "value"))
                     .transpose()?;
+                let owner_id = ca
+                    .kw(&["owner", "ownerid", "object", "objectid", "solid"])
+                    .filter(|v| !matches!(v, Value::Null))
+                    .map(|v| resolve_object_id(self, v, "addAnchor owner"))
+                    .transpose()?;
                 let kind = if point_b.is_some() {
                     "dimension".to_string()
                 } else {
@@ -3250,6 +3289,7 @@ impl RsHost for Document {
                     point_b,
                     normal,
                     value,
+                    owner_id,
                 });
                 Ok(Value::Str(anc_name))
             }
@@ -3743,7 +3783,9 @@ impl RsHost for Document {
             | "addcountersinkhole"
             | "addcsinkhole"
             | "addtappedhole"
-            | "addhexnuthole" => {
+            | "addhexnuthole"
+            | "addcaptivenuthole"
+            | "addheatsethole" => {
                 let (obj_id, faces, attrs) = get_faces(
                     self,
                     ca.req(0, &["solid", "objectid", "brep"], name, "solid")?,
@@ -3778,6 +3820,8 @@ impl RsHost for Document {
                         }
                     }
                     "addhexnuthole" => HoleKind::HexNut,
+                    "addcaptivenuthole" => HoleKind::CaptiveNut,
+                    "addheatsethole" => HoleKind::HeatSet,
                     _ => HoleKind::Clearance,
                 };
                 let kind = match ca.kw(&["kind", "type", "holestyle", "style"]) {
@@ -3807,16 +3851,58 @@ impl RsHost for Document {
                     .kw(&["cboredepth", "headdepth", "nutdepth"])
                     .map(|v| to_positive(v, "addHole head depth"))
                     .transpose()?;
+                let fit = parse_fit_opt(&ca)?;
+                let teardrop = ca
+                    .kw(&["teardrop"])
+                    .map(|v| to_bool(v, "teardrop"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let sacrificial_bridge = match ca.kw(&["sacrificialbridge", "bridge", "bridgelayer"]) {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+                    Some(Value::Bool(true)) => Some(self.print_profile().layer_height_mm),
+                    Some(v) => {
+                        let t = to_number(v, "sacrificial_bridge")?;
+                        if t > 0.0 {
+                            Some(t)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let side_slot = ca
+                    .kw(&["sideslot", "chute", "nutslot"])
+                    .map(|v| to_bool(v, "side_slot"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let slot_dir = ca
+                    .kw(&["slotdir", "chutedir"])
+                    .filter(|v| !matches!(v, Value::Null))
+                    .map(|v| to_uv(v, "slot_dir"))
+                    .transpose()?;
+                let heat_set_relief = ca
+                    .kw(&["relief", "threadrelief"])
+                    .filter(|v| !matches!(v, Value::Null))
+                    .map(|v| to_bool(v, "relief"))
+                    .transpose()?;
 
-                let new_faces = cut_holes(
+                let new_faces = cut_holes_with_options(
                     &faces,
                     &face_sel,
                     &positions,
                     &spec,
                     kind,
                     depth,
-                    cb_diam,
-                    cb_depth,
+                    &HoleOptions {
+                        cbore_diameter_override: cb_diam,
+                        cbore_depth_override: cb_depth,
+                        fit,
+                        profile: self.print_profile(),
+                        teardrop,
+                        sacrificial_bridge,
+                        side_slot,
+                        slot_dir,
+                        heat_set_relief,
+                    },
                     self.tolerance(),
                 )?;
                 let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
@@ -3845,14 +3931,17 @@ impl RsHost for Document {
                 let w_val = ca.req(4, &["width", "diameter", "spec"], name, "width")?;
                 let width = parse_width_or_iso_clearance(w_val, "addSlot width")?;
                 let depth = parse_cut_depth(ca.opt(5, &["depth"]), "addSlot depth")?;
+                let fit = parse_fit_opt(&ca)?;
 
-                let new_faces = cut_slot(
+                let new_faces = cut_slot_with_fit(
                     &faces,
                     &face_sel,
                     start,
                     end,
                     width,
                     depth,
+                    fit,
+                    self.print_profile(),
                     self.tolerance(),
                 )?;
                 let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
@@ -3879,8 +3968,17 @@ impl RsHost for Document {
                     ca.kw(&["depth"])
                 };
                 let depth = parse_cut_depth(depth_val, "addPocket depth")?;
+                let fit = parse_fit_opt(&ca)?;
 
-                let new_faces = cut_pocket(&faces, &face_sel, &profile, depth, self.tolerance())?;
+                let new_faces = cut_pocket_with_fit(
+                    &faces,
+                    &face_sel,
+                    &profile,
+                    depth,
+                    fit,
+                    self.print_profile(),
+                    self.tolerance(),
+                )?;
                 let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
                 let id = self.replace(&obj_id, new_obj)?;
                 Ok(Value::ObjectRef(id))
@@ -3905,11 +4003,310 @@ impl RsHost for Document {
                     ca.req(2, &["height", "extrude", "h"], name, "height")?
                 };
                 let height = to_positive(h_val, "addBoss height")?;
+                let fit = parse_fit_opt(&ca)?;
 
-                let new_faces = add_boss(&faces, &face_sel, &profile, height, self.tolerance())?;
+                let new_faces = add_boss_with_fit(
+                    &faces,
+                    &face_sel,
+                    &profile,
+                    height,
+                    fit,
+                    self.print_profile(),
+                    self.tolerance(),
+                )?;
                 let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
                 let id = self.replace(&obj_id, new_obj)?;
                 Ok(Value::ObjectRef(id))
+            }
+            "printprofile" | "setprintprofile" => {
+                let mut prof = self.print_profile();
+                if let Some(p_val) = ca.opt(0, &["process", "kind", "mode"]) {
+                    let s = p_val.as_str().ok_or_else(|| {
+                        NurbsError::new("BAD_PROCESS", "PrintProfile: process must be 'fdm', 'sla', or 'cnc'.")
+                    })?;
+                    prof.process = ProcessKind::parse(s)?;
+                }
+                if let Some(n_val) = ca.opt(1, &["nozzle", "nozzlemm", "nozzlediameter"]) {
+                    prof.nozzle_mm = to_positive(n_val, "PrintProfile nozzle")?;
+                }
+                if let Some(l_val) = ca.opt(2, &["layer", "layerheight", "layerheightmm", "lh"]) {
+                    prof.layer_height_mm = to_positive(l_val, "PrintProfile layer")?;
+                }
+                self.set_print_profile(prof);
+                Ok(Value::Map(vec![
+                    ("process".to_string(), Value::Str(prof.process.as_str().to_string())),
+                    ("nozzle".to_string(), Value::Number(prof.nozzle_mm)),
+                    ("layer".to_string(), Value::Number(prof.layer_height_mm)),
+                    ("nozzle_mm".to_string(), Value::Number(prof.nozzle_mm)),
+                    ("layer_height_mm".to_string(), Value::Number(prof.layer_height_mm)),
+                ]))
+            }
+            "addsnapfit" | "snapfit" => {
+                let solid_opt = ca.opt(0, &["solid", "objectid", "brep"]);
+                let at = match ca.opt(2, &["at", "point", "center", "position"]) {
+                    Some(v) => parse_face_coord(v, "addSnapFit at")?,
+                    None => FaceCoord::Local2D([0.0, 0.0]),
+                };
+                let width = ca
+                    .opt(3, &["width", "w"])
+                    .map(|v| to_positive(v, "addSnapFit width"))
+                    .transpose()?
+                    .unwrap_or(8.0);
+                let height = ca
+                    .opt(4, &["height", "h"])
+                    .map(|v| to_positive(v, "addSnapFit height"))
+                    .transpose()?
+                    .unwrap_or(12.0);
+                let thickness = ca
+                    .opt(5, &["thickness", "t"])
+                    .map(|v| to_positive(v, "addSnapFit thickness"))
+                    .transpose()?
+                    .unwrap_or(1.8);
+                let overhang = ca
+                    .opt(6, &["overhang", "catch", "lip"])
+                    .map(|v| to_positive(v, "addSnapFit overhang"))
+                    .transpose()?
+                    .unwrap_or(1.2);
+                let dir = ca
+                    .opt(7, &["dir", "direction"])
+                    .map(|v| to_uv(v, "addSnapFit dir"))
+                    .transpose()?
+                    .unwrap_or([1.0, 0.0]);
+
+                let params = SnapFitParams {
+                    at,
+                    width,
+                    height,
+                    thickness,
+                    overhang,
+                    dir,
+                };
+
+                if let Some(s_val) = solid_opt {
+                    let (obj_id, faces, attrs) = get_faces(self, s_val, "addSnapFit solid")?;
+                    let face_sel = parse_single_face_selector(
+                        ca.opt(1, &["face", "faceselector"]),
+                        "top",
+                        "addSnapFit face",
+                    )?;
+                    let new_faces =
+                        add_snap_fit_to_solid(&faces, &face_sel, &params, self.tolerance())?;
+                    let new_obj = ModelObject::from_faces(String::new(), new_faces, attrs)?;
+                    let id = self.replace(&obj_id, new_obj)?;
+                    Ok(Value::ObjectRef(id))
+                } else {
+                    let pl = to_plane(ca.kw(&["plane"]), "addSnapFit plane")?;
+                    let faces = build_snap_fit_solid(&pl, &params, 0.0, self.tolerance())?;
+                    let attrs = ObjectAttributes {
+                        name: Some("snap_fit".to_string()),
+                        layer: Some("mounts".to_string()),
+                        color: Some([226, 132, 46]),
+                        ..ObjectAttributes::default()
+                    };
+                    let obj = ModelObject::from_faces(String::new(), faces, attrs)?;
+                    Ok(Value::ObjectRef(self.register(obj)))
+                }
+            }
+            "addmount" => {
+                let kind_raw = ca
+                    .req(0, &["kind", "type", "mount"], name, "kind")?
+                    .as_str()
+                    .ok_or_else(|| NurbsError::new("BAD_MOUNT_KIND", "AddMount: kind must be a string."))?;
+                let mk = kind_raw
+                    .trim()
+                    .to_ascii_lowercase()
+                    .replace(['-', '_', ' '], "");
+
+                let mount_spec = match mk.as_str() {
+                    "gridfinity" => {
+                        let ux = ca
+                            .opt(1, &["ux", "nx", "unitsx"])
+                            .map(|v| to_number(v, "ux"))
+                            .transpose()?
+                            .unwrap_or(1.0)
+                            .round() as usize;
+                        let uy = ca
+                            .opt(2, &["uy", "ny", "unitsy"])
+                            .map(|v| to_number(v, "uy"))
+                            .transpose()?
+                            .unwrap_or(1.0)
+                            .round() as usize;
+                        let magnet_holes = ca
+                            .opt(3, &["magnetholes", "magnets"])
+                            .map(|v| to_bool(v, "magnet_holes"))
+                            .transpose()?
+                            .unwrap_or(true);
+                        let screw_holes = ca
+                            .opt(4, &["screwholes", "screws"])
+                            .map(|v| to_bool(v, "screw_holes"))
+                            .transpose()?
+                            .unwrap_or(false);
+                        MountSpec::Gridfinity {
+                            ux,
+                            uy,
+                            magnet_holes,
+                            screw_holes,
+                        }
+                    }
+                    "skadis" | "ikeaskadis" => {
+                        let hooks = ca
+                            .opt(1, &["hooks", "count", "n"])
+                            .map(|v| to_number(v, "hooks"))
+                            .transpose()?
+                            .unwrap_or(2.0)
+                            .round() as usize;
+                        let spacing = ca
+                            .opt(2, &["spacing", "pitch"])
+                            .map(|v| to_positive(v, "spacing"))
+                            .transpose()?
+                            .unwrap_or(40.0);
+                        let backplate = ca
+                            .opt(3, &["backplate", "plate"])
+                            .map(|v| to_bool(v, "backplate"))
+                            .transpose()?
+                            .unwrap_or(true);
+                        MountSpec::Skadis {
+                            hooks,
+                            spacing,
+                            backplate,
+                        }
+                    }
+                    "gopro" | "actioncam" => {
+                        let prongs = ca
+                            .opt(1, &["prongs", "fins", "tabs"])
+                            .map(|v| to_number(v, "prongs"))
+                            .transpose()?
+                            .unwrap_or(2.0)
+                            .round() as usize;
+                        let height = ca
+                            .opt(2, &["height", "h"])
+                            .map(|v| to_positive(v, "height"))
+                            .transpose()?
+                            .unwrap_or(16.0);
+                        let teardrop = ca
+                            .opt(3, &["teardrop"])
+                            .map(|v| to_bool(v, "teardrop"))
+                            .transpose()?
+                            .unwrap_or(true);
+                        MountSpec::GoPro {
+                            prongs,
+                            height,
+                            teardrop,
+                        }
+                    }
+                    "vesa" => {
+                        let size = ca
+                            .opt(1, &["size", "pitch", "pattern"])
+                            .map(|v| to_positive(v, "size"))
+                            .transpose()?
+                            .unwrap_or(75.0);
+                        let thickness = ca
+                            .opt(2, &["thickness", "t"])
+                            .map(|v| to_positive(v, "thickness"))
+                            .transpose()?
+                            .unwrap_or(4.0);
+                        let countersunk = ca
+                            .opt(3, &["countersunk", "csink"])
+                            .map(|v| to_bool(v, "countersunk"))
+                            .transpose()?
+                            .unwrap_or(false);
+                        MountSpec::Vesa {
+                            size,
+                            thickness,
+                            countersunk,
+                        }
+                    }
+                    "extrusion2020" | "2020" | "vslot2020" | "tslot2020" => {
+                        let length = ca
+                            .opt(1, &["length", "span", "l"])
+                            .map(|v| to_positive(v, "length"))
+                            .transpose()?
+                            .unwrap_or(24.0);
+                        MountSpec::Extrusion2020 { length }
+                    }
+                    "din35" | "din" | "dinrail" => {
+                        let width = ca
+                            .opt(1, &["width", "w"])
+                            .map(|v| to_positive(v, "width"))
+                            .transpose()?
+                            .unwrap_or(16.0);
+                        MountSpec::Din35 { width }
+                    }
+                    other => {
+                        return fail_hint(
+                            "BAD_MOUNT_KIND",
+                            format!("Unknown mount kind '{other}'."),
+                            "Supported mounts: 'gridfinity', 'skadis', 'gopro', 'vesa', 'extrusion2020', 'din35'.",
+                        );
+                    }
+                };
+
+                let mut res = build_mount(&mount_spec, self.print_profile(), self.tolerance())?;
+                if let Some(custom_name) = ca.kw(&["name"]).and_then(Value::as_str) {
+                    res.name = custom_name.to_string();
+                }
+                if let Some(custom_layer) = ca.kw(&["layer"]).and_then(Value::as_str) {
+                    res.layer = custom_layer.to_string();
+                }
+                if let Some(col_val) = ca.kw(&["color"]) {
+                    res.color = parse_color_arg(col_val, "AddMount color")?;
+                }
+
+                let attrs = ObjectAttributes {
+                    name: Some(res.name),
+                    layer: Some(res.layer),
+                    color: Some(res.color),
+                    ..ObjectAttributes::default()
+                };
+                let obj = ModelObject::from_faces(String::new(), res.faces, attrs)?;
+                let id = self.register(obj);
+                for mut anc in res.anchors {
+                    anc.owner_id = Some(id.clone());
+                    self.set_anchor(anc);
+                }
+                Ok(Value::ObjectRef(id))
+            }
+            "orientforprint" | "autoorient" => {
+                let first_opt = ca.opt(0, &["objids", "objectids", "objects", "object", "solid"]);
+                let (ids, overhang_deg) = if let Some(v0) = first_opt {
+                    if v0.as_f64().is_some() && ca.kw(&["overhangdeg", "overhang"]).is_none() {
+                        (None, to_positive(v0, "overhang_deg")?)
+                    } else {
+                        let resolved = resolve_object_id_list(self, v0, "OrientForPrint obj_ids")?;
+                        let ov = ca
+                            .opt(1, &["overhangdeg", "overhang"])
+                            .map(|v| to_positive(v, "overhang_deg"))
+                            .transpose()?
+                            .unwrap_or(45.0);
+                        (Some(resolved), ov)
+                    }
+                } else {
+                    let ov = ca
+                        .opt(1, &["overhangdeg", "overhang"])
+                        .map(|v| to_positive(v, "overhang_deg"))
+                        .transpose()?
+                        .unwrap_or(45.0);
+                    (None, ov)
+                };
+
+                let res = self.orient_for_print(ids.as_deref(), overhang_deg)?;
+                Ok(Value::Map(vec![
+                    ("rotation_deg".to_string(), Value::Number(res.rotation_deg)),
+                    ("rotation_axis".to_string(), vec3_val(res.rotation_axis)),
+                    ("bed_contact_mm2".to_string(), Value::Number(res.bed_contact_mm2)),
+                    ("overhang_ratio".to_string(), Value::Number(res.overhang_ratio)),
+                ]))
+            }
+            "checkprintability" | "dfmlint" => {
+                let overhang_deg = ca
+                    .opt(0, &["overhangdeg", "overhang", "angle"])
+                    .map(|v| to_positive(v, "overhang_deg"))
+                    .transpose()?
+                    .unwrap_or(45.0);
+                let rep = self.check_printability(overhang_deg);
+                let json_val = serde_json::to_value(&rep)
+                    .map_err(|e| NurbsError::new("JSON_ERROR", e.to_string()))?;
+                Ok(json_to_runtime_val(&json_val))
             }
             "addrib" | "rib" => {
                 let (obj_id, faces, attrs) = get_faces(
@@ -4272,6 +4669,33 @@ fn parse_xform_matrix(v: &Value) -> NurbsResult<Xform> {
 }
 
 // ---------------------------------------------------------------- Mechanical Engineering Feature Parsers
+
+fn parse_fit_opt(ca: &CallArgs<'_>) -> NurbsResult<Option<FitClass>> {
+    match ca.kw(&["fit", "fitclass", "allowance"]) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| NurbsError::new("BAD_FIT_CLASS", "fit must be a string (e.g. 'clearance', 'press', 'free', 'print_in_place', 'exact')."))?;
+            Ok(Some(FitClass::parse(s)?))
+        }
+    }
+}
+
+fn json_to_runtime_val(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(s) => Value::Str(s.clone()),
+        serde_json::Value::Array(arr) => Value::List(arr.iter().map(json_to_runtime_val).collect()),
+        serde_json::Value::Object(map) => Value::Map(
+            map.iter()
+                .map(|(k, val)| (k.clone(), json_to_runtime_val(val)))
+                .collect(),
+        ),
+    }
+}
 
 fn parse_single_face_selector(
     v: Option<&Value>,

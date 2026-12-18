@@ -39,6 +39,8 @@ const fn default_roughness() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObjectAttributes {
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
     pub color: Option<[u8; 3]>,
     #[serde(default = "default_metallic")]
     pub metallic: f32,
@@ -50,6 +52,7 @@ impl Default for ObjectAttributes {
     fn default() -> Self {
         Self {
             name: None,
+            layer: None,
             color: None,
             metallic: default_metallic(),
             roughness: default_roughness(),
@@ -705,6 +708,7 @@ impl ModelObject {
                 let cage_pts = c.points();
                 let mut item = RenderItem::from_curve(display_name, poly, color)
                     .with_id(obj_id)
+                    .with_layer(attrs.layer.clone())
                     .with_material(attrs.metallic, attrs.roughness);
                 if cage_pts.len() >= 2 {
                     item.control_cages.push(cage_pts);
@@ -738,6 +742,7 @@ impl ModelObject {
                 let centerlines = detect_circular_centerlines(&typed_edges, tol);
                 let mut item = RenderItem::from_mesh(display_name, mesh, color)
                     .with_id(obj_id)
+                    .with_layer(attrs.layer.clone())
                     .with_material(attrs.metallic, attrs.roughness)
                     .with_edges(edge_polylines)
                     .with_diagnostics(closed, typed_edges, uv_polylines, face_labels);
@@ -784,6 +789,7 @@ impl ModelObject {
                 let centerlines = detect_circular_centerlines(&typed_edges, tol);
                 let mut item = RenderItem::from_mesh(display_name, mesh, color)
                     .with_id(obj_id)
+                    .with_layer(attrs.layer.clone())
                     .with_material(attrs.metallic, attrs.roughness)
                     .with_edges(edge_polylines)
                     .with_diagnostics(closed, typed_edges, uv_polylines, face_labels);

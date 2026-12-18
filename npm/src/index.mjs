@@ -288,13 +288,15 @@ export class CerosSession {
 
   /**
    * Return full NURBS / B-Rep definition and exact Gauss mass properties for `id`
-   * (or `{ tolerance, objects }` when `id` is omitted).
+   * (or `{ tolerance, objects, teardown? }` when `id` is omitted).
    * @param {string} [id]
+   * @param {{ teardown?: boolean }} [opts]
    */
-  inspectObject(id) {
+  inspectObject(id, opts = {}) {
     return this.#callJson({
       op: "inspect_object",
       ...(id ? { id: String(id) } : {}),
+      ...(opts?.teardown ? { teardown: true } : {}),
     });
   }
 
@@ -312,10 +314,15 @@ export class CerosSession {
   }
 
   /**
-   * Run deterministic manifold & multi-part assembly contact-graph lint.
+   * Run deterministic manifold & multi-part assembly contact-graph lint (with optional 3D-print `dfm: "fdm"`).
+   * @param {{ dfm?: "fdm", overhang_deg?: number }} [opts]
    */
-  lint() {
-    return this.#callJson({ op: "lint" });
+  lint(opts = {}) {
+    return this.#callJson({
+      op: "lint",
+      ...(opts?.dfm ? { dfm: String(opts.dfm) } : {}),
+      ...(opts?.overhang_deg != null ? { overhang_deg: Number(opts.overhang_deg) } : {}),
+    });
   }
 
   /**

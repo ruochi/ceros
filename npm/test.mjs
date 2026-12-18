@@ -213,11 +213,33 @@ try {
     const lintOut = JSON.parse(
       execFileSync(
         process.execPath,
-        [cliBin, "lint", "-c", "rs.AddBox([0,0,0], 10, 10, 10)", "--json"],
+        [cliBin, "lint", "-c", "rs.AddMount('gridfinity', ux=1, uy=1)", "--dfm", "fdm", "--json"],
         { encoding: "utf8" }
       )
     );
     assert.equal(lintOut.ok, true);
+    assert.equal(lintOut.dfm.process, "fdm");
+    assert.ok(lintOut.dfm.total_bed_contact_mm2 > 200);
+
+    const teardownOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          "inspect",
+          "-c",
+          "a = rs.AddBox([0,0,0], 30, 30, 10); b = rs.AddBox([5,5,10], 20, 20, 6); rs.ObjectName(b, 'lid')",
+          "--teardown",
+        ],
+        { encoding: "utf8" }
+      )
+    );
+    assert.equal(teardownOut.teardown.parts.length, 2);
+    assert.ok(
+      teardownOut.teardown.parts.some(
+        (p) => p.explodeOrder > 0 && Math.hypot(...p.explodeVecMm) > 1
+      )
+    );
 
     const inspectOut = JSON.parse(
       execFileSync(

@@ -2,12 +2,14 @@
 //! geometric inspection, craftsmanship linting, studio/blueprint rendering, and CAD exporters.
 
 use ceros_brep::{
-    brep_topology, draw_blueprint_svg, draw_blueprint_svg_with_options, export_3dm, export_3mf,
-    export_glb_rich, export_obj, export_step, export_stl, face_region, import_3dm, import_obj,
-    import_step, import_stl, is_closed_solid, lint_objects, object_distance, outward_signs,
-    render_png, render_scene_png, render_scene_png_with_lint, render_styled_png, BlueprintOptions,
-    ExportStepOptions, ImportReport, LintReport, ModelObject, NurbsCurve, NurbsSurface, RenderItem,
-    RenderOptions, RenderStyle, SceneAnchor3D, StepUnit, ViewKind,
+    brep_topology, build_teardown_json, check_printability_fdm_with_lint, draw_blueprint_svg,
+    draw_blueprint_svg_with_options, export_3dm, export_3mf, export_glb_rich_with_nozzle,
+    export_obj, export_step, export_stl, face_region, import_3dm, import_obj, import_step,
+    import_stl, is_closed_solid, lint_objects, object_distance, orient_object_for_print,
+    outward_signs, render_png, render_scene_png, render_scene_png_with_lint, render_styled_png,
+    BlueprintOptions, DfmReport, ExportStepOptions, ImportReport, LintReport, ModelObject,
+    NurbsCurve, NurbsSurface, OrientPrintResult, PrintProfile, RenderItem, RenderOptions,
+    RenderStyle, SceneAnchor3D, StepUnit, ViewKind,
 };
 use ceros_core::errors::{fail, fail_hint, NurbsResult};
 use ceros_core::knots::rhino_knots;
@@ -69,6 +71,8 @@ pub struct Document {
     next_id: usize,
     #[serde(default = "default_tolerance")]
     tolerance: f64,
+    #[serde(default)]
+    print_profile: PrintProfile,
 }
 
 impl Default for Document {
@@ -84,6 +88,7 @@ impl Document {
             anchors: Vec::new(),
             next_id: 1,
             tolerance: DEFAULT_TOLERANCE,
+            print_profile: PrintProfile::default(),
         }
     }
 
@@ -187,6 +192,17 @@ impl Document {
         self.objects.clear();
         self.anchors.clear();
         self.next_id = 1;
+        self.print_profile = PrintProfile::default();
+    }
+
+    #[inline]
+    pub fn print_profile(&self) -> PrintProfile {
+        self.print_profile
+    }
+
+    #[inline]
+    pub fn set_print_profile(&mut self, profile: PrintProfile) {
+        self.print_profile = profile;
     }
 
     /// Add or overwrite a named 3D spatial anchor (`rs.AddAnchor`) exported into `.glb` `extras.ceros.anchors`.
@@ -242,6 +258,7 @@ impl Document {
                         "id": c.id,
                         "type": "curve",
                         "name": attrs.name,
+                        "layer": attrs.layer,
                         "color": attrs.color,
                         "metallic": attrs.metallic,
                         "roughness": attrs.roughness,
@@ -255,6 +272,7 @@ impl Document {
                         "id": s.id,
                         "type": "surface",
                         "name": attrs.name,
+                        "layer": attrs.layer,
                         "color": attrs.color,
                         "metallic": attrs.metallic,
                         "roughness": attrs.roughness,
@@ -267,6 +285,7 @@ impl Document {
                         "id": p.id,
                         "type": "polysurface",
                         "name": attrs.name,
+                        "layer": attrs.layer,
                         "color": attrs.color,
                         "metallic": attrs.metallic,
                         "roughness": attrs.roughness,
@@ -481,6 +500,90 @@ impl Document {
         lint_objects(&self.objects, self.tolerance)
     }
 
+    /// Run FDM 3D-printing manufacturability DFM lint (`bed_contact`, COM stability, overhangs, `min_wall < 2×nozzle`).
+    pub fn check_printability(&self, overhang_deg: f64) -> DfmReport {
+        let items = self.render_items(None).unwrap_or_default();
+        let lint = lint_objects(&self.objects, self.tolerance);
+        check_printability_fdm_with_lint(
+            &items,
+            self.print_profile.nozzle_mm,
+            overhang_deg,
+            Some(&lint),
+        )
+    }
+
+    /// Auto-orient selected (or all) document solids onto the `Z = 0` build plate to minimize overhangs
+    /// and maximize bed contact area.
+    pub fn orient_for_print(
+        &mut self,
+        ids: Option<&[String]>,
+        overhang_deg: f64,
+    ) -> NurbsResult<OrientPrintResult> {
+        let target_indices: Vec<usize> = match ids {
+            None => (0..self.objects.len()).collect(),
+            Some(list) if list.is_empty() => (0..self.objects.len()).collect(),
+            Some(list) => {
+                let mut idxs = Vec::with_capacity(list.len());
+                for id_or_name in list {
+                    let idx = self
+                        .find_index(id_or_name)
+                        .ok_or_else(|| not_found_err(id_or_name))?;
+                    idxs.push(idx);
+                }
+                idxs
+            }
+        };
+
+        if target_indices.is_empty() {
+            return Ok(OrientPrintResult {
+                rotation_deg: 0.0,
+                rotation_axis: [0.0, 0.0, 1.0],
+                bed_contact_mm2: 0.0,
+                overhang_ratio: 0.0,
+            });
+        }
+
+        let tol = self.tolerance;
+        let mut max_rot = 0.0_f64;
+        let mut primary_axis = [0.0, 0.0, 1.0];
+        let mut total_bed = 0.0_f64;
+        let mut max_ov = 0.0_f64;
+
+        for idx in target_indices {
+            let res = orient_object_for_print(&mut self.objects[idx], overhang_deg, tol);
+            if res.rotation_deg >= max_rot {
+                max_rot = res.rotation_deg;
+                primary_axis = res.rotation_axis;
+            }
+            total_bed += res.bed_contact_mm2;
+            max_ov = max_ov.max(res.overhang_ratio);
+        }
+
+        Ok(OrientPrintResult {
+            rotation_deg: max_rot,
+            rotation_axis: primary_axis,
+            bed_contact_mm2: (total_bed * 1000.0).round() / 1000.0,
+            overhang_ratio: (max_ov * 10000.0).round() / 10000.0,
+        })
+    }
+
+    /// Compute the multi-part assembly explode-vector & DFM teardown contract JSON.
+    pub fn teardown(&self, unit: StepUnit) -> NurbsResult<serde_json::Value> {
+        let items = self.render_items(None)?;
+        let lint = if self.objects.len() <= 24 {
+            Some(lint_objects(&self.objects, self.tolerance))
+        } else {
+            None
+        };
+        Ok(build_teardown_json(
+            &items,
+            unit.as_meters(),
+            &self.anchors,
+            lint.as_ref(),
+            self.print_profile.nozzle_mm,
+        ))
+    }
+
     // ---------------------------------------------------------------- Rendering & CAD Exporters
 
     /// Convert selected (or all) document objects into [`RenderItem`]s.
@@ -585,11 +688,12 @@ impl Document {
         } else {
             None
         };
-        Ok(export_glb_rich(
+        Ok(export_glb_rich_with_nozzle(
             &items,
             unit.as_meters(),
             &self.anchors,
             lint.as_ref(),
+            self.print_profile.nozzle_mm,
         ))
     }
 

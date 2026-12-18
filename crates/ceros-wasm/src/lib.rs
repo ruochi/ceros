@@ -49,23 +49,26 @@ Case: `rs.AddLoftSrf` == `rs.addLoftSrf` == `rs.add_loft_srf`. Single-item retur
 - `rs.AddThread(origin_or_plane, major_r, pitch, height, internal=False)` — closed ISO-metric 60° helical thread solid
 
 ## Mechanical Features, Booleans, Fillets & Shelling
-- `face` selector accepts `"top"`, `"bottom"`, `"front"`, `"back"`, `"left"`, `"right"`, `"F0".."Fn"` badge, index `0`, or `[x,y,z]`; `at` accepts `[u,v]` on face or `[x,y,z]` (or list `[[u1,v1],...]`)
-- `rs.FacePlane(solid, face="top")` | `rs.FastenerSpec("M4")` (`M1.6..M20` clearance/cbore/csink/tap_drill/hex_flats)
-- `rs.AddHole(solid, face="top", at=[0,0], spec="M4"|diam, depth="through"|mm, kind="clearance"|"counterbore"|"countersink"|"tap_drill"|"threaded"|"hex_nut")` (aliases: `AddCounterboreHole`, `AddCountersinkHole`, `AddTappedHole`, `AddHexNutHole`)
-- `rs.AddSlot(solid, face="top", start=[-10,0], end=[10,0], width="M4"|mm, depth="through"|mm)` — stadium adjustment slot
-- `rs.AddPocket(solid, face="top", profile=crv?, diameter=?, width=?, height=?, radius=0, at=[0,0], depth="through"|mm)`
-- `rs.AddBoss(solid, face="top", profile=crv?, diameter=?, width=?, length=?, radius=0, at=[0,0], height=mm)`
-- `rs.AddRib(solid, p0, p1, thickness=3.0, up=[0,0,1])` — welds triangular structural gusset rib into junction
+- `face`: `"top"|"bottom"|"front"|"back"|"left"|"right"|"F0".."Fn"|0|[x,y,z]`; `at`: `[u,v]` or `[x,y,z]` (or list)
+- `rs.FacePlane(solid, face="top")` | `rs.FastenerSpec("M4")` (`M1.6..M20`)
+- `rs.PrintProfile(process="fdm"|"sla"|"cnc", nozzle=0.4, layer=0.2)` (`fit="exact"|"press"|"clearance"|"free"|"print_in_place"`)
+- `rs.AddHole(solid, face="top", at=[0,0], spec="M4"|d, depth="through"|mm, kind="clearance"|"counterbore"|"countersink"|"tap_drill"|"threaded"|"hex_nut"|"captive_nut"|"heat_set", fit=?, teardrop=False, sacrificial_bridge=False, side_slot=False, slot_dir=?)`
+- `rs.AddSlot(solid, face="top", start=[-10,0], end=[10,0], width="M4"|mm, depth="through"|mm, fit=?)`
+- `rs.AddPocket(solid, face="top", profile=crv?, diameter=?, width=?, height=?, radius=0, at=[0,0], depth="through"|mm, fit=?)`
+- `rs.AddBoss(solid, face="top", profile=crv?, diameter=?, width=?, length=?, radius=0, at=[0,0], height=mm, fit=?)`
+- `rs.AddRib(solid, p0, p1, thickness=3.0, up=[0,0,1])` | `rs.AddSnapFit(solid=None, face="top", at=[0,0], width=8, height=12, thickness=1.8, overhang=1.2, dir=[1,0])`
+- `rs.AddMount(kind, **kw)` — `"gridfinity"`(`ux,uy,magnet_holes,screw_holes`), `"skadis"`(`hooks,spacing,backplate`), `"gopro"`(`prongs,height`), `"vesa"`(`size,thickness`), `"extrusion2020"`(`length`), `"din35"`(`width`)
+- `rs.OrientForPrint(obj_ids=None, overhang_deg=45.0)` | `rs.CheckPrintability(overhang_deg=45.0)`
 - `rs.PolarPattern(obj, count, angle=360, center=[0,0,0], axis=[0,0,1], union_to=?, subtract_from=?)` | `rs.LinearPattern(obj, dir, count, spacing?)` | `rs.GridPattern(obj, nx, ny, sx, sy, plane?, centered=False)`
 - `rs.CapPlanarHoles(srf)` | `rs.BooleanUnion([a, b, ...])` | `rs.BooleanDifference(a, b)` | `rs.BooleanIntersection(a, b)` | `rs.SplitBrep(brep, cutter)` | `rs.TrimBrep(obj, cutter_or_plane)` | `rs.JoinSurfaces(objs)`
-- `rs.FilletEdges(solid, edges, r)` & `rs.ChamferEdges(solid, edges, dist)` — `edges`: `"top"`, `"bottom"`, `"vertical"`, `"horizontal"`, `"top_rim"`, `"bottom_rim"`, `"convex"`, `"concave"`, `"E0".."En"`, `None` (all), index `0`, or `[[x,y,z]]`
+- `rs.FilletEdges(solid, edges, r)` & `rs.ChamferEdges(solid, edges, dist)` — `edges`: `"top"|"bottom"|"vertical"|"horizontal"|"top_rim"|"bottom_rim"|"convex"|"concave"|"E0".."En"|None|0|[[x,y,z]]`
 - `rs.Shell(solid, open_faces, thickness)` | `rs.OffsetSurface(srf, dist, create_solid=True)`
 
 ## Transforms, Placement, Measure & Styling
 - `rs.MoveObject(o, [dx,dy,dz])` | `rs.CopyObject(o, [dx,dy,dz])` | `rs.RotateObject(o, center, deg, axis=[0,0,1], copy=False)`
 - `rs.ScaleObject(o, origin, [sx,sy,sz])` | `rs.MirrorObject(o, p0, p1, copy=False)` | `rs.PlaceOn(moving, target, "top", offset=0)`
 - `rs.SurfaceArea(o)` | `rs.SurfaceVolume(o)` | `rs.SurfaceVolumeCentroid(o)` | `rs.ObjectDistance(a, b)` | `rs.BoundingBox(o)`
-- `rs.ObjectName(o, "part")` | `rs.ObjectColor(o, "steel" | "#4E7FA8" | [r,g,b])` | `rs.ObjectMaterial(o, metallic=0.8, roughness=0.25)`
+- `rs.ObjectName(o, "part")` | `rs.ObjectLayer(o, "mounts")` | `rs.ObjectColor(o, "steel" | "#4E7FA8" | [r,g,b])` | `rs.ObjectMaterial(o, metallic=0.8, roughness=0.25)` | `rs.AddAnchor(name, pt, label?)`
 - `rs.DeleteObject(o)` | `rs.AllObjects()` | `rs.WorldXYPlane()` / `WorldYZPlane()` / `WorldZXPlane()` / `PlaneFromNormal(o, n)`
 
 ## AI Visual Diagnostics (`ceros debug`, `--style`, MCP `views`/`style`)
@@ -307,6 +310,15 @@ fn dispatch_op(session: &mut Session, op: &str, req: &Value) -> i32 {
                     Ok(info) => set_json_output(&info),
                     Err(e) => set_nurbs_error(e),
                 }
+            } else if req.get("teardown").and_then(Value::as_bool).unwrap_or(false) {
+                match session.doc.teardown(StepUnit::Mm) {
+                    Ok(teardown) => set_json_output(&json!({
+                        "tolerance": session.doc.tolerance(),
+                        "objects": session.doc.list_objects(),
+                        "teardown": teardown,
+                    })),
+                    Err(e) => set_nurbs_error(e),
+                }
             } else {
                 set_json_output(&json!({
                     "tolerance": session.doc.tolerance(),
@@ -332,7 +344,25 @@ fn dispatch_op(session: &mut Session, op: &str, req: &Value) -> i32 {
             }
         }
 
-        "lint" => set_json_output(&json!(session.doc.lint())),
+        "lint" => {
+            let mut out = json!(session.doc.lint());
+            if let Some(dfm_mode) = req.get("dfm").and_then(Value::as_str) {
+                if dfm_mode.trim().eq_ignore_ascii_case("fdm") {
+                    let ov = req
+                        .get("overhang_deg")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(45.0);
+                    out["dfm"] = json!(session.doc.check_printability(ov));
+                } else {
+                    return set_error_output(
+                        "BAD_DFM_MODE",
+                        format!("Unsupported dfm mode \"{dfm_mode}\". Expected \"fdm\"."),
+                        None,
+                    );
+                }
+            }
+            set_json_output(&out)
+        }
 
         "tx" => {
             let Some(action) = req.get("action").and_then(Value::as_str) else {
@@ -933,7 +963,23 @@ fn mcp_call_tool(
                 Err(e) => tool_error(e.to_string()),
             }
         }
-        "lint_scene" => tool_json(&json!(session.doc.lint()), false),
+        "lint_scene" | "ceros_lint" => {
+            let mut payload = json!(session.doc.lint());
+            if let Some(dfm_mode) = args.get("dfm").and_then(Value::as_str) {
+                if dfm_mode.trim().eq_ignore_ascii_case("fdm") {
+                    let ov = args
+                        .get("overhang_deg")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(45.0);
+                    payload["dfm"] = json!(session.doc.check_printability(ov));
+                } else {
+                    return tool_error(format!(
+                        "Unsupported dfm mode \"{dfm_mode}\". Expected \"fdm\"."
+                    ));
+                }
+            }
+            tool_json(&payload, false)
+        }
         "render_views" => mcp_tool_render_views(session, args),
         "draw_blueprint" => mcp_tool_draw_blueprint(session, args, files),
         "export_cad" => mcp_tool_export_cad(session, args, files),
@@ -1040,8 +1086,15 @@ fn mcp_tool_run_script(
                 "active_objects".to_string(),
                 json!(session.doc.all_objects().len()),
             );
-            if run_lint {
+            let dfm_mode = args.get("dfm").and_then(Value::as_str);
+            if run_lint || dfm_mode.is_some() {
                 map.insert("lint".to_string(), json!(session.doc.lint()));
+            }
+            if dfm_mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("fdm")) {
+                map.insert(
+                    "dfm".to_string(),
+                    json!(session.doc.check_printability(45.0)),
+                );
             }
             if let Some(out_raw) = args.get("out").and_then(Value::as_str) {
                 let (ew, eh) = if size_explicit {
@@ -1350,6 +1403,7 @@ fn mcp_tool_definitions() -> Value {
                     "code": { "type": "string", "description": "Python or JS script body using `rs.*`." },
                     "reset": { "type": "boolean", "description": "Clear document & script variables before running." },
                     "lint": { "type": "boolean", "description": "Include manifold & pairwise assembly contact-graph lint report." },
+                    "dfm": { "type": "string", "enum": ["fdm"], "description": "Optional manufacturing DFM audit mode (\"fdm\", also implies `lint: true`)." },
                     "views": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -1401,9 +1455,27 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "lint_scene",
-            "title": "Lint manifold & assembly contact graph",
-            "description": "Deterministic craftsmanship audit: checks CLOSED_SOLID vs OPEN_SHELL / DEGENERATE per object and classifies pairwise assembly relations into CONTACT, INTERSECTING, NEAR_GAP, or DISJOINT.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "title": "Lint manifold, assembly contact graph & 3D-print DFM",
+            "description": "Deterministic craftsmanship & printability audit: checks CLOSED_SOLID vs OPEN_SHELL / DEGENERATE per object, classifies pairwise assembly relations into CONTACT, INTERSECTING, NEAR_GAP, or DISJOINT, and optionally runs FDM 3D-print DFM (`dfm: \"fdm\"`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dfm": { "type": "string", "enum": ["fdm"], "description": "Optional manufacturing DFM audit mode (\"fdm\")." },
+                    "overhang_deg": { "type": "number", "description": "Max self-supporting overhang angle in degrees (default 45)." }
+                }
+            }
+        },
+        {
+            "name": "ceros_lint",
+            "title": "Lint manifold, assembly contact graph & 3D-print DFM",
+            "description": "Alias for `lint_scene` supporting optional `dfm: \"fdm\"` 3D-printability audit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dfm": { "type": "string", "enum": ["fdm"], "description": "Optional manufacturing DFM audit mode (\"fdm\")." },
+                    "overhang_deg": { "type": "number", "description": "Max self-supporting overhang angle in degrees (default 45)." }
+                }
+            }
         },
         {
             "name": "render_views",

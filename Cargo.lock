@@ -46,6 +46,7 @@ version = "0.3.0"
 dependencies = [
  "ceros-brep",
  "ceros-core",
+ "miniz_oxide",
  "serde",
  "serde_json",
 ]

@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 use ceros_core::arc::make_arc;
 use ceros_core::construct::{
     cone_surfaces_between_points, cylinder_surfaces, extrude_straight, line_curve, polyline_curve,
-    rectangle_curve, thread_surfaces, Plane,
+    rectangle_curve, revolve, thread_surfaces, Plane,
 };
 use ceros_core::curve::{curve_domain, curve_point, CurveData};
 use ceros_core::errors::{fail, fail_hint, NurbsResult};
@@ -23,6 +23,7 @@ use ceros_core::vec::{
     add, cross, distance, dot, from_homogeneous, is_finite_vec3, length, normalize, perpendicular,
     scale, sub, to_homogeneous, Vec2, Vec3,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::brep::{
     boolean_faces, cap_planar_holes_faces, face_boundary_3d, face_sample, is_closed_solid,
@@ -30,6 +31,182 @@ use crate::brep::{
 };
 use crate::objects::NurbsSurface;
 use crate::shell::{pick_brep_faces, FaceSelector};
+
+// ============================================================================
+// 0. Manufacturing Process Profile & Fit Allowance System
+// ============================================================================
+
+/// Manufacturing process family controlling dimensional fit compensation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcessKind {
+    /// Machined / exact nominal CAD geometry (`0.0 mm` default offset).
+    #[default]
+    Cnc,
+    /// Fused Deposition Modeling filament 3D printing (`nozzle_mm`, `layer_height_mm`).
+    Fdm,
+    /// Stereolithography / MSLA resin 3D printing (half FDM fit allowances).
+    Sla,
+}
+
+impl ProcessKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cnc => "cnc",
+            Self::Fdm => "fdm",
+            Self::Sla => "sla",
+        }
+    }
+
+    pub fn parse(raw: &str) -> NurbsResult<Self> {
+        match raw.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+            "cnc" | "exact" | "machined" | "nominal" => Ok(Self::Cnc),
+            "fdm" | "fff" | "filament" | "3dprint" => Ok(Self::Fdm),
+            "sla" | "msla" | "dlp" | "resin" => Ok(Self::Sla),
+            other => fail_hint(
+                "BAD_PROCESS",
+                format!("Unknown manufacturing process '{other}'."),
+                "Supported processes: 'fdm', 'sla', 'cnc'.",
+            ),
+        }
+    }
+}
+
+/// Engineering mating fit class for holes, pockets, slots, and bosses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitClass {
+    /// Zero allowance (`0.0 mm`).
+    Exact,
+    /// Interference / snug friction press fit (`+0.10 mm` FDM, `+0.05 mm` SLA, `-0.02 mm` CNC).
+    Press,
+    /// Standard sliding assembly clearance (`+0.20 mm` FDM, `+0.10 mm` SLA, `+0.05 mm` CNC).
+    Clearance,
+    /// Free-running / easy drop-in fit (`+0.30 mm` FDM, `+0.15 mm` SLA, `+0.10 mm` CNC).
+    Free,
+    /// Captive print-in-place mechanism / hinge gap (`+0.35 mm` FDM, `+0.175 mm` SLA, `+0.12 mm` CNC).
+    PrintInPlace,
+}
+
+impl FitClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Press => "press",
+            Self::Clearance => "clearance",
+            Self::Free => "free",
+            Self::PrintInPlace => "print_in_place",
+        }
+    }
+
+    pub fn parse(raw: &str) -> NurbsResult<Self> {
+        match raw.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+            "exact" | "nominal" | "none" | "zero" => Ok(Self::Exact),
+            "press" | "pressfit" | "interference" | "snug" | "tight" => Ok(Self::Press),
+            "clearance" | "slip" | "close" | "medium" | "standard" => Ok(Self::Clearance),
+            "free" | "loose" | "running" | "wide" => Ok(Self::Free),
+            "printinplace" | "pip" | "captive" | "hinge" => Ok(Self::PrintInPlace),
+            other => fail_hint(
+                "BAD_FIT_CLASS",
+                format!("Unknown fit class '{other}'."),
+                "Supported fit classes: 'exact', 'press', 'clearance', 'free', 'print_in_place'.",
+            ),
+        }
+    }
+}
+
+/// Active document manufacturing profile (`rs.PrintProfile`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PrintProfile {
+    pub process: ProcessKind,
+    pub nozzle_mm: f64,
+    pub layer_height_mm: f64,
+}
+
+impl Default for PrintProfile {
+    fn default() -> Self {
+        Self {
+            process: ProcessKind::Cnc,
+            nozzle_mm: 0.4,
+            layer_height_mm: 0.2,
+        }
+    }
+}
+
+impl PrintProfile {
+    /// Gentle nozzle diameter scaling factor for FDM (`1.0` at `0.4 mm` nozzle).
+    #[inline]
+    pub fn fdm_nozzle_scale(self) -> f64 {
+        let n = if self.nozzle_mm.is_finite() && self.nozzle_mm > 0.05 {
+            self.nozzle_mm
+        } else {
+            0.4
+        };
+        (0.5 + 0.5 * (n / 0.4)).clamp(0.6, 1.75)
+    }
+
+    /// Raw diametral/width allowance in mm for an explicit [`FitClass`] under this process.
+    pub fn allowance_for_fit(self, fit: FitClass) -> f64 {
+        match self.process {
+            ProcessKind::Fdm => {
+                let s = self.fdm_nozzle_scale();
+                match fit {
+                    FitClass::Exact => 0.0,
+                    FitClass::Press => 0.10 * s,
+                    FitClass::Clearance => 0.20 * s,
+                    FitClass::Free => 0.30 * s,
+                    FitClass::PrintInPlace => 0.35 * s,
+                }
+            }
+            ProcessKind::Sla => match fit {
+                FitClass::Exact => 0.0,
+                FitClass::Press => 0.05,
+                FitClass::Clearance => 0.10,
+                FitClass::Free => 0.15,
+                FitClass::PrintInPlace => 0.175,
+            },
+            ProcessKind::Cnc => match fit {
+                FitClass::Exact => 0.0,
+                FitClass::Press => -0.02,
+                FitClass::Clearance => 0.05,
+                FitClass::Free => 0.10,
+                FitClass::PrintInPlace => 0.12,
+            },
+        }
+    }
+
+    /// Diametral/width expansion (`+mm`) for internal bores, pockets, and slots.
+    /// When `fit` is `None`:
+    /// - `Cnc` -> `0.0`
+    /// - `Fdm` / `Sla` -> `Clearance` allowance if `default_clearance_when_printed`, else `0.0`.
+    pub fn internal_allowance(
+        self,
+        fit: Option<FitClass>,
+        default_clearance_when_printed: bool,
+    ) -> f64 {
+        match fit {
+            Some(fc) => self.allowance_for_fit(fc),
+            None => match self.process {
+                ProcessKind::Cnc => 0.0,
+                ProcessKind::Fdm | ProcessKind::Sla => {
+                    if default_clearance_when_printed {
+                        self.allowance_for_fit(FitClass::Clearance)
+                    } else {
+                        0.0
+                    }
+                }
+            },
+        }
+    }
+
+    /// Signed diametral/width delta (`-allowance`) applied to external bosses when `fit` is specified.
+    pub fn boss_delta(self, fit: Option<FitClass>) -> f64 {
+        match fit {
+            Some(fc) => -self.allowance_for_fit(fc),
+            None => 0.0,
+        }
+    }
+}
 
 // ============================================================================
 // 1. ISO Metric Fastener Standards Table (M1.6 .. M20)
@@ -103,6 +280,49 @@ pub fn iso_fastener_spec(raw: &str) -> NurbsResult<IsoFastenerSpec> {
         "BAD_FASTENER_SPEC",
         format!("Unknown ISO metric fastener spec '{raw}'."),
         "Supported specs: M1.6, M2, M2.5, M3, M4, M5, M6, M8, M10, M12, M14, M16, M20 (or pass a numeric diameter in mm).",
+    )
+}
+
+/// Voron / CNC-Kitchen standard stepped brass heat-set insert pocket geometry (in millimeters).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatSetSpec {
+    pub name: &'static str,
+    pub nominal: f64,
+    /// Entry pilot alignment step diameter (`Ø4.2 mm` for M3).
+    pub pilot_diam: f64,
+    /// Entry pilot alignment step depth (`1.2 mm` for M3).
+    pub pilot_depth: f64,
+    /// Main knurled melt-engagement bore diameter (`Ø4.0 mm` for M3).
+    pub bore_diam: f64,
+    /// Main melt-engagement bore depth below pilot (`4.5 mm` for M3).
+    pub bore_depth: f64,
+    /// Coaxial bottom screw thread-overflow relief diameter (`Ø3.2 mm` for M3).
+    pub relief_diam: f64,
+    /// 45° top entry lead-in chamfer width (`0.5 mm` for M3).
+    pub chamfer: f64,
+}
+
+const HEAT_SET_INSERTS: &[HeatSetSpec] = &[
+    HeatSetSpec { name: "M2",   nominal: 2.0, pilot_diam: 3.4,  pilot_depth: 0.8, bore_diam: 3.2, bore_depth: 3.2,  relief_diam: 2.2, chamfer: 0.35 },
+    HeatSetSpec { name: "M2.5", nominal: 2.5, pilot_diam: 3.8,  pilot_depth: 1.0, bore_diam: 3.5, bore_depth: 3.8,  relief_diam: 2.7, chamfer: 0.40 },
+    HeatSetSpec { name: "M3",   nominal: 3.0, pilot_diam: 4.2,  pilot_depth: 1.2, bore_diam: 4.0, bore_depth: 4.5,  relief_diam: 3.2, chamfer: 0.50 },
+    HeatSetSpec { name: "M4",   nominal: 4.0, pilot_diam: 5.8,  pilot_depth: 1.4, bore_diam: 5.6, bore_depth: 6.0,  relief_diam: 4.3, chamfer: 0.55 },
+    HeatSetSpec { name: "M5",   nominal: 5.0, pilot_diam: 6.7,  pilot_depth: 1.6, bore_diam: 6.4, bore_depth: 7.0,  relief_diam: 5.3, chamfer: 0.60 },
+    HeatSetSpec { name: "M6",   nominal: 6.0, pilot_diam: 8.3,  pilot_depth: 1.8, bore_diam: 8.0, bore_depth: 8.5,  relief_diam: 6.4, chamfer: 0.70 },
+    HeatSetSpec { name: "M8",   nominal: 8.0, pilot_diam: 10.0, pilot_depth: 2.0, bore_diam: 9.6, bore_depth: 10.5, relief_diam: 8.4, chamfer: 0.80 },
+];
+
+/// Look up a Voron / CNC-Kitchen stepped brass heat-set insert spec (`"M2"`, `"M2.5"`, `"M3"`, `"M4"`, `"M5"`, `"M6"`, `"M8"`).
+pub fn heat_set_spec(raw: &str) -> NurbsResult<HeatSetSpec> {
+    let trimmed = raw.trim().to_ascii_uppercase();
+    let base = trimmed.split_once('X').map_or(trimmed.as_str(), |(b, _)| b.trim());
+    if let Some(found) = HEAT_SET_INSERTS.iter().copied().find(|s| s.name == base) {
+        return Ok(found);
+    }
+    fail_hint(
+        "BAD_HEAT_SET_SPEC",
+        format!("Unsupported heat-set insert size '{raw}'."),
+        "Supported brass heat-set insert sizes: M2, M2.5, M3, M4, M5, M6, M8.",
     )
 }
 
@@ -627,8 +847,12 @@ pub enum HoleKind {
     Countersink,
     /// True helical ISO 60° internal tapped thread cut (`thread_surfaces(..., internal=true)`).
     Threaded,
-    /// Clearance hole paired with an ISO 4032 recessed hexagonal captive-nut pocket.
+    /// Clearance hole paired with an ISO 4032 recessed hexagonal nut pocket.
     HexNut,
+    /// 3D-printed captive hex nut trap (`hex_flats + fit_allowance`, `hex_depth + 0.2`) with optional lateral side insertion chute.
+    CaptiveNut,
+    /// Voron / CNC-Kitchen stepped brass heat-set insert hole (`M2..M8`).
+    HeatSet,
 }
 
 impl HoleKind {
@@ -639,14 +863,89 @@ impl HoleKind {
             "counterbore" | "cbore" | "shcs" | "socket" => Ok(Self::Counterbore),
             "countersink" | "csink" | "flathead" | "fhcs" => Ok(Self::Countersink),
             "threaded" | "thread" | "helical" | "internalthread" => Ok(Self::Threaded),
-            "hexnut" | "nut" | "captivenut" | "hex" => Ok(Self::HexNut),
+            "hexnut" | "nut" | "hex" => Ok(Self::HexNut),
+            "captivenut" | "nuttrap" | "captive" => Ok(Self::CaptiveNut),
+            "heatset" | "insert" | "heatsetinsert" | "brassinsert" => Ok(Self::HeatSet),
             other => fail_hint(
                 "BAD_HOLE_KIND",
                 format!("Unknown hole kind '{other}'."),
-                "Supported kinds: 'clearance', 'counterbore', 'countersink', 'tap_drill', 'threaded', 'hex_nut'.",
+                "Supported kinds: 'clearance', 'counterbore', 'countersink', 'tap_drill', 'threaded', 'hex_nut', 'captive_nut', 'heat_set'.",
             ),
         }
     }
+}
+
+/// Extended manufacturing & 3D-printing options for [`cut_holes_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HoleOptions {
+    pub cbore_diameter_override: Option<f64>,
+    pub cbore_depth_override: Option<f64>,
+    pub fit: Option<FitClass>,
+    pub profile: PrintProfile,
+    /// Cut a 45°-apex teardrop bore when horizontal/tilted (`|axis.z| < 0.65`) for support-free FDM printing.
+    pub teardrop: bool,
+    /// Leave a solid single-layer sacrificial bridge membrane (thickness in mm) between outer pocket and shaft bore.
+    pub sacrificial_bridge: Option<f64>,
+    /// Cut a lateral nut-insertion chute out to the nearest (or `slot_dir`) side of the part for `captive_nut`/`hex_nut`.
+    pub side_slot: bool,
+    /// Explicit 2D direction `[dx, dy]` in the face workplane for the lateral nut-insertion chute.
+    pub slot_dir: Option<Vec2>,
+    /// Cut coaxial bottom thread-overflow relief bore on `heat_set` holes (default `true` when `None`).
+    pub heat_set_relief: Option<bool>,
+}
+
+/// Build an exact closed rational NURBS $45^\circ$-apex teardrop cross-section curve centered at `center`
+/// in the plane perpendicular to unit drilling vector `axis` (`|axis[2]| < 0.65`), with circular bottom 270° arc
+/// of `radius` and two tangent roof lines meeting at `+Z` build-plate vertical (`r * √2`).
+pub fn teardrop_curve(center: Vec3, axis: Vec3, radius: f64) -> NurbsResult<CurveData> {
+    if !(radius > 0.0 && radius.is_finite()) {
+        return fail("BAD_RADIUS", format!("teardrop_curve: radius must be > 0, got {radius}."));
+    }
+    let dir = normalize(axis);
+    let up_proj = sub([0.0, 0.0, 1.0], scale(dir, dir[2]));
+    if length(up_proj) <= 1e-4 {
+        let pl = Plane::from_normal(center, dir)?;
+        return Ok(make_arc(center, pl.x_axis, pl.y_axis, radius, radius, 0.0, 2.0 * PI));
+    }
+    let v_up = normalize(up_proj);
+    let u_right = normalize(cross(v_up, dir));
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+
+    let arc_270 = make_arc(center, u_right, v_up, radius, radius, 0.75 * PI, 1.5 * PI);
+    let p_right = add(
+        center,
+        add(scale(u_right, radius * inv_sqrt2), scale(v_up, radius * inv_sqrt2)),
+    );
+    let p_left = add(
+        center,
+        add(scale(u_right, -radius * inv_sqrt2), scale(v_up, radius * inv_sqrt2)),
+    );
+    let p_apex = add(center, scale(v_up, radius * std::f64::consts::SQRT_2));
+
+    let seg1 = line_curve(p_right, p_apex)?;
+    let seg2 = line_curve(p_apex, p_left)?;
+    join_curves(&[arc_270, seg1, seg2])
+}
+
+/// Build a closed cylinder or $45^\circ$-apex teardrop bore cutter solid along `in_n` (falling back cleanly
+/// to a standard circular cylinder whenever `!teardrop` or `|in_n.z| >= 0.65`).
+pub fn bore_cutter_solid(
+    prefix: &str,
+    start_pt: Vec3,
+    in_n: Vec3,
+    x_hint: Vec3,
+    height: f64,
+    radius: f64,
+    teardrop: bool,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsSurface>> {
+    let dir = normalize(in_n);
+    if teardrop && dir[2].abs() < 0.65 {
+        let crv = teardrop_curve(start_pt, dir, radius)?;
+        return extrude_closed_curve_solid(&crv, scale(dir, height), tol);
+    }
+    let pl = Plane::from_normal_and_xaxis(start_pt, dir, x_hint)?;
+    capped_cylinder_solid(prefix, &pl, height, radius, tol)
 }
 
 fn wrap_surfaces(prefix: &str, srfs: Vec<ceros_core::SurfaceData>) -> NurbsResult<Vec<NurbsSurface>> {
@@ -656,6 +955,111 @@ fn wrap_surfaces(prefix: &str, srfs: Vec<ceros_core::SurfaceData>) -> NurbsResul
     }
     orient_outward(&mut out);
     Ok(out)
+}
+
+/// Build a single watertight revolved stepped cutter solid (with Cartesian planar end caps and zero `r=0` poles)
+/// for Voron / CNC-Kitchen brass heat-set inserts (`45° chamfer + pilot step + main engagement bore + optional relief`).
+#[allow(clippy::too_many_arguments)]
+fn stepped_heat_set_solid(
+    prefix: &str,
+    center_on_face: Vec3,
+    out_n: Vec3,
+    in_n: Vec3,
+    x_axis: Vec3,
+    overshoot: f64,
+    chamfer: f64,
+    pilot_r: f64,
+    pilot_depth: f64,
+    bore_r: f64,
+    bore_end: f64,
+    relief_r_and_depth: Option<(f64, f64)>,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsSurface>> {
+    let mut rz: Vec<(f64, f64)> = Vec::with_capacity(10);
+    let has_pilot = bore_end > pilot_depth + tol * 25.0 && pilot_r > bore_r + tol * 10.0;
+    let top_bore_r = if has_pilot { pilot_r } else { bore_r };
+    let has_chamfer = chamfer > tol * 10.0 && bore_end > chamfer + 0.25;
+
+    if has_chamfer {
+        let entry_r_at_overshoot = top_bore_r + chamfer + overshoot;
+        rz.push((entry_r_at_overshoot, -overshoot));
+        rz.push((top_bore_r, chamfer));
+    } else {
+        rz.push((top_bore_r, -overshoot));
+    }
+
+    if has_pilot {
+        rz.push((pilot_r, pilot_depth));
+        rz.push((bore_r, pilot_depth));
+    }
+    rz.push((bore_r, bore_end));
+
+    if let Some((rel_r, rel_end)) = relief_r_and_depth {
+        if rel_end > bore_end + tol * 25.0 && (rel_r - bore_r).abs() > tol * 10.0 {
+            rz.push((rel_r, bore_end));
+            rz.push((rel_r, rel_end));
+        }
+    }
+
+    let _ = out_n;
+    let pts_3d: Vec<Vec3> = rz
+        .iter()
+        .map(|&(r, z)| add(center_on_face, add(scale(x_axis, r), scale(in_n, z))))
+        .collect();
+    let prof = polyline_curve(&pts_3d)?;
+    let rev_srf = revolve(&prof, center_on_face, add(center_on_face, in_n), 0.0, 2.0 * PI)?;
+
+    let pieces = split_surface_at_creases(&rev_srf);
+    let mut walls = Vec::with_capacity(pieces.len());
+    for (i, sd) in pieces.into_iter().enumerate() {
+        walls.push(NurbsSurface::new(format!("{prefix}-w-{i}"), sd)?);
+    }
+
+    let (mut capped, did_cap) = cap_planar_holes_faces(&walls, tol);
+    if !did_cap || !is_closed_solid(&capped, tol) {
+        let &(r_top, z_top) = rz.first().unwrap();
+        let &(r_bot, z_bot) = rz.last().unwrap();
+        let top_pl =
+            Plane::from_normal_and_xaxis(add(center_on_face, scale(in_n, z_top)), in_n, x_axis)?;
+        let bot_pl =
+            Plane::from_normal_and_xaxis(add(center_on_face, scale(in_n, z_bot)), in_n, x_axis)?;
+        let c_top = make_arc(
+            top_pl.origin,
+            top_pl.x_axis,
+            top_pl.y_axis,
+            r_top,
+            r_top,
+            0.0,
+            2.0 * PI,
+        );
+        let c_bot = make_arc(
+            bot_pl.origin,
+            bot_pl.x_axis,
+            bot_pl.y_axis,
+            r_bot,
+            r_bot,
+            0.0,
+            2.0 * PI,
+        );
+        let sample_circle = |c: &CurveData| -> Vec<Vec3> {
+            (0..48)
+                .map(|k| curve_point(c, (2.0 * PI * k as f64) / 48.0))
+                .collect()
+        };
+        let (cap_t, _) = crate::brep::planar_faces(&[sample_circle(&c_top)], tol);
+        let (cap_b, _) = crate::brep::planar_faces(&[sample_circle(&c_bot)], tol);
+        capped = walls;
+        capped.extend(cap_t);
+        capped.extend(cap_b);
+    }
+    if !is_closed_solid(&capped, tol) {
+        return fail(
+            "CAP_FAILED",
+            "stepped_heat_set_solid: failed to build closed heat-set cutter.",
+        );
+    }
+    orient_outward(&mut capped);
+    Ok(capped)
 }
 
 /// Build a closed cylinder solid with an exact rational NURBS side wall and Cartesian planar end caps
@@ -747,6 +1151,67 @@ pub fn cut_holes(
     cbore_depth_override: Option<f64>,
     tol: f64,
 ) -> NurbsResult<Vec<NurbsSurface>> {
+    cut_holes_with_options(
+        faces,
+        face_selector,
+        positions,
+        spec,
+        kind,
+        depth,
+        &HoleOptions {
+            cbore_diameter_override,
+            cbore_depth_override,
+            ..HoleOptions::default()
+        },
+        tol,
+    )
+}
+
+/// Pick the nearest lateral exit direction `[dx, dy]` in `wp_plane` from `center_on_face` out of `faces`.
+fn infer_nearest_side_dir_2d(faces: &[NurbsSurface], wp_plane: &Plane, center_on_face: Vec3) -> Vec2 {
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for f in faces {
+        for p in f.points() {
+            let rel = sub(p, center_on_face);
+            let u = dot(rel, wp_plane.x_axis);
+            let v = dot(rel, wp_plane.y_axis);
+            u_min = u_min.min(u);
+            u_max = u_max.max(u);
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
+        }
+    }
+    if !u_min.is_finite() {
+        return [1.0, 0.0];
+    }
+    let cands = [
+        (u_max.abs(), [1.0, 0.0]),
+        (u_min.abs(), [-1.0, 0.0]),
+        (v_max.abs(), [0.0, 1.0]),
+        (v_min.abs(), [0.0, -1.0]),
+    ];
+    cands
+        .into_iter()
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map_or([1.0, 0.0], |(_, dir)| dir)
+}
+
+/// Drill one or more mechanical or 3D-printing holes (`heat_set`, `captive_nut`, `teardrop`, `sacrificial_bridge`,
+/// process `fit` compensation, and lateral `side_slot` nut traps) into `faces`.
+#[allow(clippy::too_many_arguments)]
+pub fn cut_holes_with_options(
+    faces: &[NurbsSurface],
+    face_selector: &FaceSelector,
+    positions: &[FaceCoord],
+    spec: &HoleDiameterSpec,
+    kind: HoleKind,
+    depth: CutDepth,
+    opts: &HoleOptions,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsSurface>> {
     require_closed(faces, tol, "AddHole")?;
     if positions.is_empty() {
         return fail("EMPTY_POSITIONS", "AddHole: at least one hole position is required.");
@@ -758,8 +1223,18 @@ pub fn cut_holes(
     let out_n = wp.plane.z_axis;
     let in_n = scale(out_n, -1.0);
 
-    // Resolve dimensions from `HoleDiameterSpec` + `HoleKind`
-    let (shaft_d, cb_d, cb_h, cs_d, pitch, hex_flats, hex_h) = match spec {
+    let default_print_fit = matches!(
+        kind,
+        HoleKind::Clearance
+            | HoleKind::Counterbore
+            | HoleKind::Countersink
+            | HoleKind::HexNut
+            | HoleKind::CaptiveNut
+    );
+    let fit_delta = opts.profile.internal_allowance(opts.fit, default_print_fit);
+
+    // Resolve dimensions from `HoleDiameterSpec` + `HoleKind` + `fit_delta`
+    let (base_shaft_d, base_cb_d, cb_h, base_cs_d, pitch, base_hex_flats, hex_h) = match spec {
         HoleDiameterSpec::Iso(iso) => {
             let sd = match kind {
                 HoleKind::TapDrill => iso.tap_drill,
@@ -768,12 +1243,12 @@ pub fn cut_holes(
             };
             (
                 sd,
-                cbore_diameter_override.unwrap_or(iso.cbore_diam),
-                cbore_depth_override.unwrap_or(iso.cbore_depth),
-                cbore_diameter_override.unwrap_or(iso.csink_diam),
+                opts.cbore_diameter_override.unwrap_or(iso.cbore_diam),
+                opts.cbore_depth_override.unwrap_or(iso.cbore_depth),
+                opts.cbore_diameter_override.unwrap_or(iso.csink_diam),
                 iso.pitch,
-                cbore_diameter_override.unwrap_or(iso.hex_flats),
-                cbore_depth_override.unwrap_or(iso.hex_depth),
+                opts.cbore_diameter_override.unwrap_or(iso.hex_flats),
+                opts.cbore_depth_override.unwrap_or(iso.hex_depth),
             )
         }
         HoleDiameterSpec::Diameter(d) => {
@@ -782,15 +1257,20 @@ pub fn cut_holes(
             }
             (
                 *d,
-                cbore_diameter_override.unwrap_or(d * 1.85),
-                cbore_depth_override.unwrap_or(*d),
-                cbore_diameter_override.unwrap_or(d * 2.0),
+                opts.cbore_diameter_override.unwrap_or(d * 1.85),
+                opts.cbore_depth_override.unwrap_or(*d),
+                opts.cbore_diameter_override.unwrap_or(d * 2.0),
                 (*d * 0.175).clamp(0.35, 2.5),
-                cbore_diameter_override.unwrap_or(d * 1.75),
-                cbore_depth_override.unwrap_or(d * 0.8),
+                opts.cbore_diameter_override.unwrap_or(d * 1.75),
+                opts.cbore_depth_override.unwrap_or(d * 0.8),
             )
         }
     };
+
+    let shaft_d = (base_shaft_d + fit_delta).max(tol * 20.0);
+    let cb_d = (base_cb_d + fit_delta).max(tol * 20.0);
+    let cs_d = (base_cs_d + fit_delta).max(tol * 20.0);
+    let hex_flats = (base_hex_flats + fit_delta).max(tol * 20.0);
 
     let mut acc = faces.to_vec();
     let entry_sm = solid_mesh(faces, Some(tol));
@@ -798,7 +1278,6 @@ pub fn cut_holes(
     for (hi, &coord) in positions.iter().enumerate() {
         let center_on_face = snap_entry_point_to_solid(&wp, coord, face_selector, &entry_sm);
         let top_pt = add(center_on_face, scale(out_n, overshoot));
-        let drill_pl = Plane::from_normal_and_xaxis(top_pt, in_n, wp.plane.x_axis)?;
 
         match kind {
             HoleKind::Threaded => {
@@ -809,11 +1288,14 @@ pub fn cut_holes(
                 acc = boolean_faces(&acc, &tool, BooleanOp::Difference, tol)?;
             }
             HoleKind::Clearance | HoleKind::TapDrill => {
-                let tool = capped_cylinder_solid(
+                let tool = bore_cutter_solid(
                     &format!("hole-{hi}"),
-                    &drill_pl,
+                    top_pt,
+                    in_n,
+                    wp.plane.x_axis,
                     overshoot + cut_depth,
                     0.5 * shaft_d,
+                    opts.teardrop,
                     tol,
                 )?;
                 acc = boolean_faces(&acc, &tool, BooleanOp::Difference, tol)?;
@@ -825,23 +1307,70 @@ pub fn cut_holes(
                         format!("AddHole: counterbore diameter ({cb_d}) must exceed shaft diameter ({shaft_d})."),
                     );
                 }
-                let shaft_tool = capped_cylinder_solid(
-                    &format!("cb-shaft-{hi}"),
-                    &drill_pl,
-                    overshoot + cut_depth,
-                    0.5 * shaft_d,
-                    tol,
-                )?;
-                acc = boolean_faces(&acc, &shaft_tool, BooleanOp::Difference, tol)?;
+                if let Some(bridge_t) = opts.sacrificial_bridge {
+                    if !(bridge_t > tol * 5.0 && bridge_t.is_finite()) {
+                        return fail("BAD_BRIDGE", format!("AddHole: sacrificial_bridge must be > 0, got {bridge_t}."));
+                    }
+                    if cut_depth <= cb_h + bridge_t + tol * 20.0 {
+                        return fail(
+                            "BAD_DEPTH",
+                            format!(
+                                "AddHole: hole depth ({cut_depth:.2}) must exceed counterbore depth ({cb_h:.2}) + sacrificial_bridge ({bridge_t:.2})."
+                            ),
+                        );
+                    }
+                    let cb_tool = bore_cutter_solid(
+                        &format!("cb-head-{hi}"),
+                        top_pt,
+                        in_n,
+                        wp.plane.x_axis,
+                        overshoot + cb_h,
+                        0.5 * cb_d,
+                        opts.teardrop,
+                        tol,
+                    )?;
+                    acc = boolean_faces(&acc, &cb_tool, BooleanOp::Difference, tol)?;
 
-                let cb_tool = capped_cylinder_solid(
-                    &format!("cb-head-{hi}"),
-                    &drill_pl,
-                    overshoot + cb_h,
-                    0.5 * cb_d,
-                    tol,
-                )?;
-                acc = boolean_faces(&acc, &cb_tool, BooleanOp::Difference, tol)?;
+                    let shaft_start = add(center_on_face, scale(in_n, cb_h + bridge_t));
+                    let extra_exit = if matches!(depth, CutDepth::ThroughAll) { overshoot } else { 0.0 };
+                    let shaft_len = (cut_depth - (cb_h + bridge_t)) + extra_exit;
+                    let shaft_tool = bore_cutter_solid(
+                        &format!("cb-shaft-{hi}"),
+                        shaft_start,
+                        in_n,
+                        wp.plane.x_axis,
+                        shaft_len,
+                        0.5 * shaft_d,
+                        opts.teardrop,
+                        tol,
+                    )?;
+                    acc = boolean_faces(&acc, &shaft_tool, BooleanOp::Difference, tol)?;
+                } else {
+                    let shaft_tool = bore_cutter_solid(
+                        &format!("cb-shaft-{hi}"),
+                        top_pt,
+                        in_n,
+                        wp.plane.x_axis,
+                        overshoot + cut_depth,
+                        0.5 * shaft_d,
+                        opts.teardrop,
+                        tol,
+                    )?;
+                    acc = boolean_faces(&acc, &shaft_tool, BooleanOp::Difference, tol)?;
+
+                    let top_cb = add(center_on_face, scale(out_n, overshoot + 0.12));
+                    let cb_tool = bore_cutter_solid(
+                        &format!("cb-head-{hi}"),
+                        top_cb,
+                        in_n,
+                        wp.plane.x_axis,
+                        (overshoot + 0.12) + cb_h,
+                        0.5 * cb_d,
+                        opts.teardrop,
+                        tol,
+                    )?;
+                    acc = boolean_faces(&acc, &cb_tool, BooleanOp::Difference, tol)?;
+                }
             }
             HoleKind::Countersink => {
                 if cs_d <= shaft_d + tol * 10.0 {
@@ -850,11 +1379,14 @@ pub fn cut_holes(
                         format!("AddHole: countersink diameter ({cs_d}) must exceed shaft diameter ({shaft_d})."),
                     );
                 }
-                let shaft_tool = capped_cylinder_solid(
+                let shaft_tool = bore_cutter_solid(
                     &format!("cs-shaft-{hi}"),
-                    &drill_pl,
+                    top_pt,
+                    in_n,
+                    wp.plane.x_axis,
                     overshoot + cut_depth,
                     0.5 * shaft_d,
+                    opts.teardrop,
                     tol,
                 )?;
                 acc = boolean_faces(&acc, &shaft_tool, BooleanOp::Difference, tol)?;
@@ -868,25 +1400,206 @@ pub fn cut_holes(
                 )?;
                 acc = boolean_faces(&acc, &cs_tool, BooleanOp::Difference, tol)?;
             }
-            HoleKind::HexNut => {
-                let shaft_tool = capped_cylinder_solid(
-                    &format!("hn-shaft-{hi}"),
-                    &drill_pl,
-                    overshoot + cut_depth,
-                    0.5 * shaft_d,
-                    tol,
-                )?;
-                acc = boolean_faces(&acc, &shaft_tool, BooleanOp::Difference, tol)?;
+            HoleKind::HexNut | HoleKind::CaptiveNut => {
+                let eff_hex_h = if kind == HoleKind::CaptiveNut && opts.cbore_depth_override.is_none() {
+                    hex_h + 0.2
+                } else {
+                    hex_h
+                };
 
-                let mut hex_pl = wp.plane;
-                hex_pl.origin = top_pt;
-                let hex_crv = regular_polygon_curve(&hex_pl, hex_flats, 6, true)?;
-                let hex_tool = extrude_closed_curve_solid(
-                    &hex_crv,
-                    scale(in_n, overshoot + hex_h),
-                    tol,
-                )?;
-                acc = boolean_faces(&acc, &hex_tool, BooleanOp::Difference, tol)?;
+                // Build hex nut pocket (with optional unified lateral insertion chute!)
+                let top_hex = add(center_on_face, scale(out_n, overshoot + 0.12));
+                let hex_tool = if opts.side_slot || opts.slot_dir.is_some() {
+                    let raw_d2 = opts
+                        .slot_dir
+                        .unwrap_or_else(|| infer_nearest_side_dir_2d(faces, &wp.plane, center_on_face));
+                    let d2_len = (raw_d2[0] * raw_d2[0] + raw_d2[1] * raw_d2[1]).sqrt();
+                    if !(d2_len > 1e-9 && d2_len.is_finite()) {
+                        return fail("BAD_SLOT_DIR", "AddHole: slot_dir must be a non-zero [dx, dy] vector.");
+                    }
+                    let d2 = [raw_d2[0] / d2_len, raw_d2[1] / d2_len];
+                    let chute_dir = normalize(add(
+                        scale(wp.plane.x_axis, d2[0]),
+                        scale(wp.plane.y_axis, d2[1]),
+                    ));
+                    let chute_perp = normalize(cross(wp.plane.z_axis, chute_dir));
+
+                    let mut max_proj = hex_flats;
+                    for f in faces {
+                        for p in f.points() {
+                            max_proj = max_proj.max(dot(sub(p, center_on_face), chute_dir));
+                        }
+                    }
+                    let chute_len = max_proj + overshoot * 2.0 + 1.0;
+                    let half_s = 0.5 * hex_flats;
+                    let r_c = half_s / (PI / 6.0).cos();
+                    let pt = |u: f64, v: f64| -> Vec3 {
+                        add(top_hex, add(scale(chute_dir, u), scale(chute_perp, v)))
+                    };
+                    let poly = vec![
+                        pt(chute_len, half_s),
+                        pt(-0.5 * r_c, half_s),
+                        pt(-r_c, 0.0),
+                        pt(-0.5 * r_c, -half_s),
+                        pt(chute_len, -half_s),
+                        pt(chute_len, half_s),
+                    ];
+                    let crv = polyline_curve(&poly)?;
+                    extrude_closed_curve_solid(&crv, scale(in_n, (overshoot + 0.12) + eff_hex_h), tol)?
+                } else {
+                    let mut hex_pl = wp.plane;
+                    hex_pl.origin = top_hex;
+                    let hex_crv = regular_polygon_curve(&hex_pl, hex_flats, 6, true)?;
+                    extrude_closed_curve_solid(
+                        &hex_crv,
+                        scale(in_n, (overshoot + 0.12) + eff_hex_h),
+                        tol,
+                    )?
+                };
+
+                if let Some(bridge_t) = opts.sacrificial_bridge {
+                    if !(bridge_t > tol * 5.0 && bridge_t.is_finite()) {
+                        return fail("BAD_BRIDGE", format!("AddHole: sacrificial_bridge must be > 0, got {bridge_t}."));
+                    }
+                    if cut_depth <= eff_hex_h + bridge_t + tol * 20.0 {
+                        return fail(
+                            "BAD_DEPTH",
+                            format!(
+                                "AddHole: hole depth ({cut_depth:.2}) must exceed nut depth ({eff_hex_h:.2}) + sacrificial_bridge ({bridge_t:.2})."
+                            ),
+                        );
+                    }
+                    acc = boolean_faces(&acc, &hex_tool, BooleanOp::Difference, tol)?;
+
+                    let shaft_start = add(center_on_face, scale(in_n, eff_hex_h + bridge_t));
+                    let extra_exit = if matches!(depth, CutDepth::ThroughAll) { overshoot } else { 0.0 };
+                    let shaft_len = (cut_depth - (eff_hex_h + bridge_t)) + extra_exit;
+                    let shaft_tool = bore_cutter_solid(
+                        &format!("hn-shaft-{hi}"),
+                        shaft_start,
+                        in_n,
+                        wp.plane.x_axis,
+                        shaft_len,
+                        0.5 * shaft_d,
+                        opts.teardrop,
+                        tol,
+                    )?;
+                    acc = boolean_faces(&acc, &shaft_tool, BooleanOp::Difference, tol)?;
+                } else {
+                    let shaft_tool = bore_cutter_solid(
+                        &format!("hn-shaft-{hi}"),
+                        top_pt,
+                        in_n,
+                        wp.plane.x_axis,
+                        overshoot + cut_depth,
+                        0.5 * shaft_d,
+                        opts.teardrop,
+                        tol,
+                    )?;
+                    acc = boolean_faces(&acc, &shaft_tool, BooleanOp::Difference, tol)?;
+                    acc = boolean_faces(&acc, &hex_tool, BooleanOp::Difference, tol)?;
+                }
+            }
+            HoleKind::HeatSet => {
+                let hs = match spec {
+                    HoleDiameterSpec::Iso(iso) => heat_set_spec(iso.name)?,
+                    HoleDiameterSpec::Diameter(d) => HeatSetSpec {
+                        name: "CUSTOM",
+                        nominal: *d,
+                        pilot_diam: d * 1.40,
+                        pilot_depth: (d * 0.40).clamp(0.6, 2.2),
+                        bore_diam: d * 1.33,
+                        bore_depth: (d * 1.50).clamp(2.5, 12.0),
+                        relief_diam: d * 1.07,
+                        chamfer: (d * 0.16).clamp(0.3, 0.8),
+                    },
+                };
+                let pilot_d = (hs.pilot_diam + fit_delta).max(tol * 20.0);
+                let bore_d = (hs.bore_diam + fit_delta).max(tol * 20.0);
+                let relief_d = (hs.relief_diam + fit_delta).max(tol * 20.0);
+                let std_bore_end = opts
+                    .cbore_depth_override
+                    .unwrap_or(hs.pilot_depth + hs.bore_depth);
+                let eff_bore_end = match depth {
+                    CutDepth::Blind(d) => d.min(std_bore_end),
+                    CutDepth::ThroughAll => {
+                        std_bore_end.min((wp.solid_span - 0.4).max(hs.pilot_depth + 0.5))
+                    }
+                };
+                let want_relief = opts.heat_set_relief.unwrap_or(true);
+                let use_teardrop = opts.teardrop && in_n[2].abs() < 0.65;
+
+                if use_teardrop {
+                    if want_relief
+                        && cut_depth > eff_bore_end + tol * 25.0
+                        && relief_d < bore_d - tol * 10.0
+                    {
+                        let relief_tool = bore_cutter_solid(
+                            &format!("hs-relief-{hi}"),
+                            top_pt,
+                            in_n,
+                            wp.plane.x_axis,
+                            overshoot + cut_depth,
+                            0.5 * relief_d,
+                            true,
+                            tol,
+                        )?;
+                        acc = boolean_faces(&acc, &relief_tool, BooleanOp::Difference, tol)?;
+                    }
+                    let top_bore = add(center_on_face, scale(out_n, overshoot + 0.10));
+                    let bore_tool = bore_cutter_solid(
+                        &format!("hs-bore-{hi}"),
+                        top_bore,
+                        in_n,
+                        wp.plane.x_axis,
+                        (overshoot + 0.10) + eff_bore_end,
+                        0.5 * bore_d,
+                        true,
+                        tol,
+                    )?;
+                    acc = boolean_faces(&acc, &bore_tool, BooleanOp::Difference, tol)?;
+
+                    if eff_bore_end > hs.pilot_depth + tol * 25.0 && pilot_d > bore_d + tol * 10.0
+                    {
+                        let top_pilot = add(center_on_face, scale(out_n, overshoot + 0.20));
+                        let pilot_tool = bore_cutter_solid(
+                            &format!("hs-pilot-{hi}"),
+                            top_pilot,
+                            in_n,
+                            wp.plane.x_axis,
+                            (overshoot + 0.20) + hs.pilot_depth,
+                            0.5 * pilot_d,
+                            true,
+                            tol,
+                        )?;
+                        acc = boolean_faces(&acc, &pilot_tool, BooleanOp::Difference, tol)?;
+                    }
+                } else {
+                    let relief_opt = if want_relief
+                        && cut_depth > eff_bore_end + tol * 25.0
+                        && relief_d < bore_d - tol * 10.0
+                    {
+                        Some((0.5 * relief_d, overshoot + cut_depth))
+                    } else {
+                        None
+                    };
+                    let hs_tool = stepped_heat_set_solid(
+                        &format!("hs-{hi}"),
+                        center_on_face,
+                        out_n,
+                        in_n,
+                        wp.plane.x_axis,
+                        overshoot,
+                        hs.chamfer,
+                        0.5 * pilot_d,
+                        hs.pilot_depth,
+                        0.5 * bore_d,
+                        eff_bore_end,
+                        relief_opt,
+                        tol,
+                    )?;
+                    acc = boolean_faces(&acc, &hs_tool, BooleanOp::Difference, tol)?;
+                }
             }
         }
     }
@@ -908,9 +1621,39 @@ pub fn cut_slot(
     depth: CutDepth,
     tol: f64,
 ) -> NurbsResult<Vec<NurbsSurface>> {
+    cut_slot_with_fit(
+        faces,
+        face_selector,
+        start,
+        end,
+        width,
+        depth,
+        None,
+        PrintProfile::default(),
+        tol,
+    )
+}
+
+/// Cut a through or blind stadium / obround mechanical adjustment slot with manufacturing `fit` compensation.
+#[allow(clippy::too_many_arguments)]
+pub fn cut_slot_with_fit(
+    faces: &[NurbsSurface],
+    face_selector: &FaceSelector,
+    start: FaceCoord,
+    end: FaceCoord,
+    width: f64,
+    depth: CutDepth,
+    fit: Option<FitClass>,
+    profile_cfg: PrintProfile,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsSurface>> {
     require_closed(faces, tol, "AddSlot")?;
     if !(width > 0.0 && width.is_finite()) {
         return fail("BAD_WIDTH", format!("AddSlot: slot width must be > 0, got {width}."));
+    }
+    let eff_width = width + profile_cfg.internal_allowance(fit, true);
+    if !(eff_width > tol * 20.0) {
+        return fail("BAD_WIDTH", format!("AddSlot: compensated slot width must be > 0, got {eff_width}."));
     }
     let wp = face_workplane(faces, face_selector, tol)?;
     let cut_depth = depth.resolve(&wp, "AddSlot")?;
@@ -921,7 +1664,7 @@ pub fn cut_slot(
     let mut top_plane = wp.plane;
     top_plane.origin = add(wp.plane.origin, scale(wp.plane.z_axis, overshoot));
 
-    let slot_crv = slot_curve_2d(&top_plane, p0, p1, width)?;
+    let slot_crv = slot_curve_2d(&top_plane, p0, p1, eff_width)?;
     let cutter = extrude_closed_curve_solid(
         &slot_crv,
         scale(wp.plane.z_axis, -(overshoot + cut_depth)),
@@ -1002,6 +1745,105 @@ fn build_profile_on_plane(spec: &ProfileSpec, wp_plane: &Plane, z_offset: f64) -
     }
 }
 
+impl ProfileSpec {
+    /// Apply a signed diametral/width fit offset (`+mm` expands pockets, `-mm` shrinks bosses).
+    pub fn with_fit_delta(&self, signed_delta: f64, tol: f64) -> NurbsResult<Self> {
+        if signed_delta.abs() <= 1e-12 {
+            return Ok(self.clone());
+        }
+        let min_dim = tol * 20.0;
+        match self {
+            Self::Circle { center, diameter } => {
+                let d = diameter + signed_delta;
+                if !(d > min_dim && d.is_finite()) {
+                    return fail("BAD_FIT", format!("Compensated diameter ({d:.4}) is <= 0."));
+                }
+                Ok(Self::Circle {
+                    center: *center,
+                    diameter: d,
+                })
+            }
+            Self::Rect {
+                center,
+                width,
+                height,
+                corner_radius,
+            } => {
+                let w = width + signed_delta;
+                let h = height + signed_delta;
+                if !(w > min_dim && h > min_dim && w.is_finite() && h.is_finite()) {
+                    return fail("BAD_FIT", format!("Compensated rect ({w:.4} x {h:.4}) is <= 0."));
+                }
+                let r = if *corner_radius > 0.0 {
+                    (*corner_radius + 0.5 * signed_delta).clamp(0.0, 0.5 * w.min(h))
+                } else {
+                    0.0
+                };
+                Ok(Self::Rect {
+                    center: *center,
+                    width: w,
+                    height: h,
+                    corner_radius: r,
+                })
+            }
+            Self::Polygon {
+                center,
+                size,
+                sides,
+                across_flats,
+            } => {
+                let s = if *across_flats {
+                    size + signed_delta
+                } else {
+                    size + 0.5 * signed_delta
+                };
+                if !(s > min_dim && s.is_finite()) {
+                    return fail("BAD_FIT", format!("Compensated polygon size ({s:.4}) is <= 0."));
+                }
+                Ok(Self::Polygon {
+                    center: *center,
+                    size: s,
+                    sides: *sides,
+                    across_flats: *across_flats,
+                })
+            }
+            Self::Curve(c) => {
+                if c.cv.is_empty() {
+                    return Ok(self.clone());
+                }
+                let pts: Vec<Vec3> = c.cv.iter().map(|&h| from_homogeneous(h)).collect();
+                let inv_n = 1.0 / (pts.len() as f64);
+                let mut cent = [0.0; 3];
+                for &p in &pts {
+                    cent = add(cent, scale(p, inv_n));
+                }
+                let avg_r: f64 = pts.iter().map(|&p| distance(p, cent)).sum::<f64>() * inv_n;
+                if avg_r <= min_dim {
+                    return Ok(self.clone());
+                }
+                let factor = (avg_r + 0.5 * signed_delta) / avg_r;
+                if !(factor > 0.05 && factor.is_finite()) {
+                    return fail("BAD_FIT", "Compensated curve profile collapsed.");
+                }
+                let cv = c
+                    .cv
+                    .iter()
+                    .map(|&h| {
+                        let p = from_homogeneous(h);
+                        let p2 = add(cent, scale(sub(p, cent), factor));
+                        to_homogeneous(p2, h[3])
+                    })
+                    .collect();
+                Ok(Self::Curve(CurveData {
+                    degree: c.degree,
+                    knots: c.knots.clone(),
+                    cv,
+                }))
+            }
+        }
+    }
+}
+
 /// Cut a planar-bottom blind or through pocket into `faces` anchored on `face_selector`.
 pub fn cut_pocket(
     faces: &[NurbsSurface],
@@ -1010,12 +1852,34 @@ pub fn cut_pocket(
     depth: CutDepth,
     tol: f64,
 ) -> NurbsResult<Vec<NurbsSurface>> {
+    cut_pocket_with_fit(
+        faces,
+        face_selector,
+        profile,
+        depth,
+        None,
+        PrintProfile::default(),
+        tol,
+    )
+}
+
+/// Cut a planar-bottom blind or through pocket with manufacturing `fit` compensation.
+pub fn cut_pocket_with_fit(
+    faces: &[NurbsSurface],
+    face_selector: &FaceSelector,
+    profile: &ProfileSpec,
+    depth: CutDepth,
+    fit: Option<FitClass>,
+    profile_cfg: PrintProfile,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsSurface>> {
     require_closed(faces, tol, "AddPocket")?;
+    let adj = profile.with_fit_delta(profile_cfg.internal_allowance(fit, true), tol)?;
     let wp = face_workplane(faces, face_selector, tol)?;
     let cut_depth = depth.resolve(&wp, "AddPocket")?;
     let overshoot = (tol * 200.0).max(0.6);
 
-    let tool = match profile {
+    let tool = match &adj {
         ProfileSpec::Circle { center, diameter } => {
             let center_on_face =
                 snap_entry_point_to_solid(&wp, *center, face_selector, &solid_mesh(faces, Some(tol)));
@@ -1048,16 +1912,38 @@ pub fn add_boss(
     height: f64,
     tol: f64,
 ) -> NurbsResult<Vec<NurbsSurface>> {
+    add_boss_with_fit(
+        faces,
+        face_selector,
+        profile,
+        height,
+        None,
+        PrintProfile::default(),
+        tol,
+    )
+}
+
+/// Extrude and union a solid boss / pad / standoff with manufacturing `fit` compensation.
+pub fn add_boss_with_fit(
+    faces: &[NurbsSurface],
+    face_selector: &FaceSelector,
+    profile: &ProfileSpec,
+    height: f64,
+    fit: Option<FitClass>,
+    profile_cfg: PrintProfile,
+    tol: f64,
+) -> NurbsResult<Vec<NurbsSurface>> {
     require_closed(faces, tol, "AddBoss")?;
     if !(height > 0.0 && height.is_finite()) {
         return fail("BAD_HEIGHT", format!("AddBoss: height must be > 0, got {height}."));
     }
+    let adj = profile.with_fit_delta(profile_cfg.boss_delta(fit), tol)?;
     let wp = face_workplane(faces, face_selector, tol)?;
     let sm = solid_mesh(faces, Some(tol));
 
     // Probe inward along `-wp.plane.z_axis` from the boss center to choose a safe embed root depth
     // that stays strictly inside the parent wall without poking through thin walls!
-    let probe_center = match profile {
+    let probe_center = match &adj {
         ProfileSpec::Circle { center, .. }
         | ProfileSpec::Rect { center, .. }
         | ProfileSpec::Polygon { center, .. } => center.to_world_on_plane(&wp.plane),
@@ -1078,7 +1964,7 @@ pub fn add_boss(
     }
     embed = embed.max(tol * 20.0);
 
-    let boss_solid = match profile {
+    let boss_solid = match &adj {
         ProfileSpec::Circle { center, diameter } => {
             let [u, v] = center.to_local_2d(&wp.plane);
             let base_pt = wp.plane.point_at(u, v, -embed);

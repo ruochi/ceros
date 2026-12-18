@@ -10,26 +10,55 @@ import { CerosSession } from "./ceros_client.js";
 const PRESETS = [
   {
     id: "l_bracket",
-    label: "Aluminum L-Bracket [Py]",
+    label: "Aluminum L-Bracket [@param] [Py]",
     slug: "machined_l_bracket",
     lang: "py",
     code: `"""Machined aluminum L-bracket: extruded polyline with automatic CreaseSplitting, concave fillet, and bolt bore."""
 import rhinoscriptsyntax as rs
 
-pts = [[0, 0, 0], [45, 0, 0], [45, 0, 8], [8, 0, 8], [8, 0, 40], [0, 0, 40], [0, 0, 0]]
+LEG_X = 45.0 # @param min=26 max=80 step=1
+LEG_Z = 40.0 # @param min=24 max=80 step=1
+WIDTH = 30.0 # @param min=18 max=60 step=2
+FILLET_R = 4.0 # @param min=1.5 max=8.0 step=0.5
+
+pts = [[0, 0, 0], [LEG_X, 0, 0], [LEG_X, 0, 8], [8, 0, 8], [8, 0, LEG_Z], [0, 0, LEG_Z], [0, 0, 0]]
 profile = rs.AddPolyline(pts)
-bracket = rs.ExtrudeCurveStraight(profile, [0, 0, 0], [0, 30, 0])
+bracket = rs.ExtrudeCurveStraight(profile, [0, 0, 0], [0, WIDTH, 0])
 rs.DeleteObject(profile)
 
 rs.CapPlanarHoles(bracket)
-rs.FilletEdges(bracket, "concave", 4.0)
+rs.FilletEdges(bracket, "concave", FILLET_R)
 
-hole = rs.AddCylinder([30, 15, -2], 14, 4.5)
+hole = rs.AddCylinder([LEG_X - 15.0, WIDTH * 0.5, -2], 14, 4.5)
 bracket = rs.BooleanDifference(bracket, hole)[0]
 
 rs.ObjectName(bracket, "machined_l_bracket")
 rs.ObjectColor(bracket, "aluminum")
 rs.ObjectMaterial(bracket, metallic=0.82, roughness=0.26)`,
+  },
+  {
+    id: "gridfinity_maker",
+    label: "3D-Print Gridfinity & Snap-Fit [@param] [Py]",
+    slug: "gridfinity_snap_organizer",
+    lang: "py",
+    code: `"""Pure-Rust 3D-printing kit: Gridfinity stepped magnet base + FDM heat-set boss + 45° cantilever snap-fits."""
+import rhinoscriptsyntax as rs
+
+UX = 2 # @param min=1 max=3 step=1
+WALL_H = 18.0 # @param min=12 max=36 step=2
+SNAP_H = 11.0 # @param min=8 max=18 step=1
+
+rs.PrintProfile(process="fdm", nozzle=0.4, layer=0.2)
+base = rs.AddMount("gridfinity", ux=UX, uy=1, magnet_holes=True)
+
+# Add central M3 Voron brass heat-set insert standoff boss
+rs.AddBoss(base, "top", diameter=10.0, height=WALL_H, at=[0, 0])
+rs.AddHole(base, "top", at=[0, 0], spec="M3", kind="heat_set", depth=10.0)
+
+# Dual opposing 45° self-supporting cantilever snap-fit latches
+span = UX * 21.0 - 5.5
+rs.AddSnapFit(base, "top", at=[-span, 0], width=8.0, height=SNAP_H, overhang=1.2, dir=[-1, 0])
+rs.AddSnapFit(base, "top", at=[span, 0], width=8.0, height=SNAP_H, overhang=1.2, dir=[1, 0])`,
   },
   {
     id: "flange",
@@ -222,6 +251,9 @@ const resetOnRunInput = /** @type {HTMLInputElement} */ (document.getElementById
 const codeEditor = /** @type {HTMLTextAreaElement} */ (document.getElementById("code-editor"));
 const lineGutter = /** @type {HTMLElement} */ (document.getElementById("line-gutter"));
 const langPill = /** @type {HTMLElement} */ (document.getElementById("lang-pill"));
+const paramSlidersPanel = /** @type {HTMLElement} */ (document.getElementById("param-sliders-panel"));
+const paramCountBadge = /** @type {HTMLElement} */ (document.getElementById("param-count-badge"));
+const paramSlidersList = /** @type {HTMLElement} */ (document.getElementById("param-sliders-list"));
 const engineStatus = /** @type {HTMLElement} */ (document.getElementById("engine-status"));
 const errorBanner = /** @type {HTMLElement} */ (document.getElementById("error-banner"));
 const consoleOutput = /** @type {HTMLElement} */ (document.getElementById("console-output"));
@@ -298,6 +330,169 @@ function updateEditorGutter() {
   }
   lineGutter.textContent = out;
   langPill.textContent = detectLanguage(codeEditor.value);
+}
+
+// ============================================================================
+// Automatic `# @param min=... max=... step=...` Live Parameter Sliders
+// ============================================================================
+
+const PARAM_LINE_RE =
+  /^(\s*(?:(?:const|let|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*;?\s*(?:#|\/\/)\s*@param\b(.*)$)/;
+
+function countStepDecimals(stepStr) {
+  if (!stepStr) return 0;
+  const dotIdx = stepStr.indexOf(".");
+  return dotIdx === -1 ? 0 : Math.min(6, stepStr.length - dotIdx - 1);
+}
+
+function parseParamAnnotations(src) {
+  const lines = src.split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = PARAM_LINE_RE.exec(lines[i]);
+    if (!m) continue;
+    const [, prefix, varName, numLiteral, suffix, metaStr] = m;
+    const value = Number(numLiteral);
+    if (!Number.isFinite(value)) continue;
+
+    const kv = {};
+    const attrRe = /([A-Za-z_]\w*)\s*[=:]\s*(?:"([^"]*)"|'([^']*)'|([^\s,;]+))/g;
+    let am;
+    while ((am = attrRe.exec(metaStr)) !== null) {
+      kv[am[1].toLowerCase()] = am[2] ?? am[3] ?? am[4];
+    }
+
+    const hasDotInLiteral = numLiteral.includes(".");
+    const min = kv.min != null && Number.isFinite(Number(kv.min))
+      ? Number(kv.min)
+      : (value >= 0 ? 0 : value * 2);
+    const max = kv.max != null && Number.isFinite(Number(kv.max))
+      ? Number(kv.max)
+      : (value === 0 ? 10 : Math.max(min + 1, Math.abs(value) * 2));
+    const stepRaw = kv.step ?? (hasDotInLiteral ? "1" : "1");
+    const stepNum = Number(stepRaw);
+    const step = Number.isFinite(stepNum) && stepNum > 0 ? stepNum : (hasDotInLiteral ? 0.5 : 1);
+    const decimals = Math.max(
+      countStepDecimals(kv.step ?? ""),
+      !kv.step && hasDotInLiteral ? countStepDecimals(numLiteral) : 0
+    );
+
+    out.push({
+      lineIndex: i,
+      name: varName,
+      label: kv.label || varName,
+      value,
+      preserveTrailingZero: hasDotInLiteral && decimals === 0,
+      prefix,
+      suffix,
+      min: Math.min(min, value),
+      max: Math.max(max, value),
+      step,
+      decimals,
+    });
+  }
+  return out;
+}
+
+function formatParamLiteral(num, decimals, preserveTrailingZero) {
+  if (decimals > 0) {
+    return Number(num.toFixed(decimals)).toFixed(decimals);
+  }
+  const rounded = Math.round(num);
+  return preserveTrailingZero ? `${rounded}.0` : String(rounded);
+}
+
+let renderedParamSig = "";
+let liveParamTimer = null;
+
+function scheduleLiveParamEval() {
+  if (liveParamTimer) clearTimeout(liveParamTimer);
+  liveParamTimer = setTimeout(() => {
+    liveParamTimer = null;
+    executeCurrentScript({ fromSlider: true });
+  }, 32);
+}
+
+function syncParamSlidersFromCode(forceRebuild = false) {
+  if (!paramSlidersPanel || !paramSlidersList) return;
+  const params = parseParamAnnotations(codeEditor.value);
+  if (params.length === 0) {
+    paramSlidersPanel.hidden = true;
+    renderedParamSig = "";
+    paramSlidersList.innerHTML = "";
+    return;
+  }
+
+  paramSlidersPanel.hidden = false;
+  if (paramCountBadge) {
+    paramCountBadge.textContent = String(params.length);
+  }
+
+  const sig = params
+    .map((p) => `${p.lineIndex}:${p.name}:${p.min}:${p.max}:${p.step}:${p.label}:${p.decimals}:${p.preserveTrailingZero}`)
+    .join("|");
+
+  if (!forceRebuild && sig === renderedParamSig) {
+    const rows = paramSlidersList.querySelectorAll(".param-row");
+    params.forEach((p, idx) => {
+      const row = rows[idx];
+      if (!row) return;
+      const input = /** @type {HTMLInputElement | null} */ (row.querySelector(".param-range"));
+      const badge = row.querySelector(".param-val");
+      const formatted = formatParamLiteral(p.value, p.decimals, p.preserveTrailingZero);
+      if (input && document.activeElement !== input) {
+        input.value = String(p.value);
+      }
+      if (badge) badge.textContent = formatted;
+    });
+    return;
+  }
+
+  renderedParamSig = sig;
+  paramSlidersList.innerHTML = "";
+
+  for (const p of params) {
+    const row = document.createElement("div");
+    row.className = "param-row";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "param-name";
+    nameEl.textContent = p.label;
+    nameEl.title = `${p.name} (min=${p.min}, max=${p.max}, step=${p.step})`;
+
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.className = "param-range";
+    slider.min = String(p.min);
+    slider.max = String(p.max);
+    slider.step = String(p.step);
+    slider.value = String(p.value);
+    slider.setAttribute("aria-label", p.label);
+
+    const valEl = document.createElement("span");
+    valEl.className = "param-val";
+    valEl.textContent = formatParamLiteral(p.value, p.decimals, p.preserveTrailingZero);
+
+    slider.addEventListener("input", () => {
+      const nextNum = Number(slider.value);
+      if (!Number.isFinite(nextNum)) return;
+      const formatted = formatParamLiteral(nextNum, p.decimals, p.preserveTrailingZero);
+      valEl.textContent = formatted;
+
+      const lines = codeEditor.value.split("\n");
+      const curMatch = PARAM_LINE_RE.exec(lines[p.lineIndex] ?? "");
+      if (curMatch) {
+        lines[p.lineIndex] = `${curMatch[1]}${formatted}${curMatch[4]}`;
+      } else {
+        lines[p.lineIndex] = `${p.prefix}${formatted}${p.suffix}`;
+      }
+      codeEditor.value = lines.join("\n");
+      scheduleLiveParamEval();
+    });
+
+    row.append(nameEl, slider, valEl);
+    paramSlidersList.appendChild(row);
+  }
 }
 
 // ============================================================================
@@ -673,18 +868,30 @@ function escapeHtml(s) {
 // Script Execution & 1-Click CAD Downloads
 // ============================================================================
 
-async function executeCurrentScript() {
+let isEvaluatingScript = false;
+let pendingQueuedEval = false;
+
+async function executeCurrentScript(opts = {}) {
   if (!session) return;
-  runBtn.disabled = true;
+  if (isEvaluatingScript) {
+    pendingQueuedEval = true;
+    return;
+  }
+  isEvaluatingScript = true;
+  if (!opts.fromSlider) {
+    runBtn.disabled = true;
+  }
   engineStatus.textContent = "Evaluating NURBS & B-Rep…";
   errorBanner.hidden = true;
   consoleOutput.hidden = true;
 
-  // Yield a micro-frame so button feedback renders cleanly before heavy boolean ops
-  await new Promise((r) => setTimeout(r, 12));
+  if (!opts.fromSlider) {
+    // Yield a micro-frame so button feedback renders cleanly before heavy boolean ops
+    await new Promise((r) => setTimeout(r, 12));
+  }
 
   const code = codeEditor.value;
-  const reset = resetOnRunInput.checked;
+  const reset = opts.fromSlider ? true : resetOnRunInput.checked;
 
   const t0 = performance.now();
   try {
@@ -722,6 +929,11 @@ async function executeCurrentScript() {
     engineStatus.textContent = "Execution error";
   } finally {
     runBtn.disabled = false;
+    isEvaluatingScript = false;
+    if (pendingQueuedEval) {
+      pendingQueuedEval = false;
+      executeCurrentScript({ fromSlider: true });
+    }
   }
 }
 
@@ -785,10 +997,14 @@ presetSelect.addEventListener("change", () => {
   currentSlug = found.slug;
   codeEditor.value = found.code;
   updateEditorGutter();
+  syncParamSlidersFromCode(true);
   executeCurrentScript();
 });
 
-codeEditor.addEventListener("input", updateEditorGutter);
+codeEditor.addEventListener("input", () => {
+  updateEditorGutter();
+  syncParamSlidersFromCode(false);
+});
 codeEditor.addEventListener("scroll", () => {
   lineGutter.scrollTop = codeEditor.scrollTop;
 });
@@ -915,6 +1131,7 @@ specDialog.addEventListener("click", (e) => {
 // Initialize Editor & Boot WebAssembly Session
 codeEditor.value = PRESETS[0].code;
 updateEditorGutter();
+syncParamSlidersFromCode(true);
 
 (async function boot() {
   try {

@@ -33,6 +33,7 @@ fn make_box_obj(id: &str, name: &str, min: Vec3, max: Vec3) -> ModelObject {
         color: parse_color_str("steel"),
         metallic: 0.35,
         roughness: 0.30,
+        ..ObjectAttributes::default()
     };
     ModelObject::PolySurface(ps)
 }

@@ -106,6 +106,8 @@ EVAL / IMPORT / EXPORT OPTIONS:
       --title <TITLE>     Product / blueprint title
       --id <ID_OR_NAME>   Target specific object ID or name (for inspect)
       --lint              Include craftsmanship & assembly contact-graph lint report
+      --dfm <MODE>        Run 3D-printing DFM printability audit (e.g. --dfm fdm; implies --lint)
+      --teardown          Include assembly explode-vector & DFM teardown contract (for inspect)
       --json              Emit machine-readable JSON output
   -h, --help              Print help
   -V, --version           Print version
@@ -133,6 +135,8 @@ function parseCliOpts(args) {
     title: null,
     targetId: null,
     lint: false,
+    dfm: null,
+    teardown: false,
     json: false,
   };
 
@@ -253,6 +257,18 @@ function parseCliOpts(args) {
         break;
       case "--lint":
         opts.lint = true;
+        break;
+      case "--dfm": {
+        const mode = nextVal(a).trim().toLowerCase();
+        if (mode !== "fdm") {
+          throw new Error(`Unsupported --dfm mode "${mode}". Supported: fdm.`);
+        }
+        opts.dfm = mode;
+        opts.lint = true;
+        break;
+      }
+      case "--teardown":
+        opts.teardown = true;
         break;
       case "--json":
         opts.json = true;
@@ -432,7 +448,7 @@ async function cmdEval(args) {
   const { session, run, activeObjects, title } = await evalIntoSession(opts);
   try {
     const exportsList = runExports(session, opts, title);
-    const lintReport = opts.lint ? session.lint() : null;
+    const lintReport = opts.lint ? session.lint(opts.dfm ? { dfm: opts.dfm } : {}) : null;
 
     if (opts.json) {
       console.log(
@@ -446,6 +462,7 @@ async function cmdEval(args) {
             value: run.value ?? null,
             exports: exportsList,
             lint: lintReport,
+            ...(lintReport?.dfm ? { dfm: lintReport.dfm } : {}),
           },
           null,
           2
@@ -568,7 +585,7 @@ async function cmdLint(args) {
   const opts = parseCliOpts(args);
   const { session } = await evalIntoSession(opts);
   try {
-    const report = session.lint();
+    const report = session.lint(opts.dfm ? { dfm: opts.dfm } : {});
     if (opts.json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
@@ -590,6 +607,14 @@ async function cmdLint(args) {
           console.log(`      note: ${rel.note}`);
         }
       }
+      if (report.dfm) {
+        console.log(
+          `DFM [FDM]: ${report.dfm.pass ? "PASS" : "WARN"} (bed_contact=${Number(report.dfm.total_bed_contact_mm2).toFixed(2)} mm², overhang_ratio=${Number(report.dfm.total_overhang_ratio).toFixed(4)})`
+        );
+        for (const w of report.dfm.warnings ?? []) {
+          console.log(`  ! dfm: ${w}`);
+        }
+      }
     }
     if (!report.ok) {
       throw new Error(`Lint failed with ${report.error_count} error(s).`);
@@ -605,7 +630,7 @@ async function cmdInspect(args) {
   try {
     const data = opts.targetId
       ? session.inspectObject(opts.targetId)
-      : session.inspectObject();
+      : session.inspectObject(undefined, { teardown: opts.teardown || opts.json });
     console.log(JSON.stringify(data, null, 2));
   } finally {
     session.dispose();

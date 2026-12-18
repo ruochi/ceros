@@ -349,6 +349,39 @@ pub fn tessellate_trimmed(s: &SurfaceData, region: &Region, opts: TessellateOpti
     let back = |p: Vec2| -> Vec2 { [u0 + p[0] / su, v0 + p[1] / sv] };
     let scaled = map_region(region, fwd);
 
+    // Measure trimmed region span in scaled parameter space so thin curved strips
+    // (e.g. a short 3mm cylindrical hole wall of circumference 118mm) still get fine
+    // boundary densification and interior Steiner grid points instead of long UV chords.
+    let mut rmin = [f64::INFINITY; 2];
+    let mut rmax = [f64::NEG_INFINITY; 2];
+    for p in &scaled.outer {
+        rmin[0] = rmin[0].min(p[0]);
+        rmin[1] = rmin[1].min(p[1]);
+        rmax[0] = rmax[0].max(p[0]);
+        rmax[1] = rmax[1].max(p[1]);
+    }
+    let rspan_u = (rmax[0] - rmin[0]).max(1e-9);
+    let rspan_v = (rmax[1] - rmin[1]).max(1e-9);
+    let rspan_min = rspan_u.min(rspan_v);
+    let rational = s.cv.iter().flatten().any(|h| (h[3] - 1.0).abs() > 1e-6);
+    let curved = s.degree_u > 1 || s.degree_v > 1 || rational;
+    let has_holes = !scaled.holes.is_empty();
+    if (curved || has_holes) && rspan_min.is_finite() && rspan_min > 1e-9 {
+        // Ensure interior Steiner samples & subdivided outer edges on both thin curved strips
+        // and multi-hole planar faces (e.g. 2x2 Gridfinity deck) so hole bridges stay local.
+        let div = if curved { 24.0 } else { 20.0 };
+        let step_u = (rspan_u / div).max(if curved { rspan_min * 0.45 } else { rspan_u / 28.0 });
+        let step_v = (rspan_v / div).max(if curved { rspan_min * 0.45 } else { rspan_v / 28.0 });
+        if us.len() < 72 && step_u > 1e-6 {
+            let cap_u = (su * (u1 - u0) / 72.0).max(step_u);
+            us = refine(&us, su, cap_u);
+        }
+        if vs.len() < 72 && step_v > 1e-6 {
+            let cap_v = (sv * (v1 - v0) / 72.0).max(step_v);
+            vs = refine(&vs, sv, cap_v);
+        }
+    }
+
     let min_u = us
         .windows(2)
         .map(|w| (w[1] - w[0]) * su)
@@ -357,7 +390,12 @@ pub fn tessellate_trimmed(s: &SurfaceData, region: &Region, opts: TessellateOpti
         .windows(2)
         .map(|w| (w[1] - w[0]) * sv)
         .fold(f64::INFINITY, f64::min);
-    let cell = min_u.min(min_v).max(1e-12);
+    let mut cell = min_u.min(min_v).max(1e-12);
+    if (curved || has_holes) && rspan_min.is_finite() && rspan_min > 1e-9 {
+        let floor_cell = (rspan_u.max(rspan_v) / 96.0).max(1e-9);
+        let target_cell = if curved { rspan_min * 0.45 } else { rspan_min / 20.0 };
+        cell = cell.min(target_cell.max(floor_cell));
+    }
     let eps = cell * 1e-6;
 
     let prep = |loop_pts: &[Vec2], ccw: bool| -> Vec<Vec2> {

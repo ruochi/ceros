@@ -38,8 +38,13 @@ Ceros combines **SolidWorks-grade mechanical engineering features** (`rs.AddHole
 
 ---
 
-## What's New in `v0.3.0`
+## What's New in `v0.3.x`
 
+- **3D Printing Craftsmanship, DFM & Maker Ecosystem Kits (`ceros-brep::{mech, print_kits, lint}`)**:
+  - **Process Profiles & Fit Allowances**: `rs.PrintProfile("fdm" | "sla" | "cnc", nozzle=0.4, layer_height=0.2, xy_comp=0.0)` and `fit="exact" | "press" | "clearance" | "free" | "print_in_place"` automatic radial/slot allowance compensation across holes, pockets, shafts, and slots.
+  - **Support-Free 3D-Printed Fasteners & Snap-Fits**: `rs.AddHole(..., kind="heat_set" | "captive_nut", teardrop=True, sacrificial_bridge=0.2)` (stepped brass heat-set insert bores, side/top captive nut slots, `45°` horizontal overhang-free teardrop bores, and `0.2 mm` 1-layer sacrificial counterbore bridges), plus parametric cantilever `rs.AddSnapFit` hook/slot pairs.
+  - **6 Standard Maker Mounts (`rs.AddMount`)**: One-call watertight `CLOSED_SOLID` bases/interfaces for `"gridfinity"` (42 mm magnetic grid), `"skadis"` (IKEA pegboard hooks), `"gopro"` (2-finger / 3-finger action cam tabs), `"vesa"` (`75×75` / `100×100`), `"extrusion2020"` (2020 V/T-slot), and `"din35"` (35 mm DIN rail clip).
+  - **Overhang / Bed-Adhesion DFM & Multi-Part Teardown Metadata**: `rs.CheckPrintability` / `rs.OrientForPrint` (`ceros lint --dfm fdm`), multi-object named `<object>` `.3mf` export for Bambu Studio / OrcaSlicer / PrusaSlicer, `.glb` analytic curvature / B-Rep topology / `rs.AddAnchor` / collision-free 3D `explodeOffset` export, and interactive `# @param` sliders in the Browser CAD Studio.
 - **SolidWorks-Grade Mechanical Engineering Feature Layer (`ceros-brep::mech` + Unified `rs.*` Superset)**:
   - **ISO Metric Fastener & Hole Wizard (`M1.6`–`M20`)**: `rs.AddHole`, `rs.AddCounterboreHole` (ISO 4762 socket-head), `rs.AddCountersinkHole` (ISO 10642 `90°` flat-head), `rs.AddTappedHole` (ISO 261 pilot drill or helical internal tap), `rs.AddHexNutHole` (ISO 4032 captive hex-nut trap), and `rs.FastenerSpec("M4")`, with automatic local surface touch-down on stepped parts and guaranteed `through_all` penetration.
   - **Slots, Pockets, Bosses, Gusset Ribs & Patterns**: `rs.AddSlot` (stadium belt/rail adjustment slots accepting `"M4"` clearance or mm), `rs.AddPocket` & `rs.AddBoss` (circular bearing seats, rounded-rect pads, or custom closed curves with thickness-safe root embedding), `rs.AddRib` (triangular structural gusset ribs welded cleanly into L-junctions), `rs.AddRoundedRect` / `rs.AddSlotCurve` / `rs.AddPolygon` / `rs.ExtrudeSolid`, and `rs.PolarPattern` / `rs.LinearPattern` / `rs.GridPattern` (with one-step `union_to` / `subtract_from` and JS trailing `{ key: value }` options objects).

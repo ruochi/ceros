@@ -1,10 +1,11 @@
 //! Pure-Rust binary glTF 2.0 (`.glb`), binary `.stl`, and Wavefront `.obj` mesh/curve exporters.
 
-use crate::lint::{LintReport, RelationKind};
+use crate::lint::{check_printability_fdm_with_lint, DfmReport, LintReport, RelationKind};
 use crate::render::{
     compute_or_validate_normals, srgb_u8_to_linear, v3_cross, v3_normalize, v3_sub, EdgeRole,
     RenderItem, SceneAnchor3D,
 };
+use ceros_core::vec::{add, cross, dot, length, normalize, scale, sub, Vec3};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 
@@ -24,9 +25,9 @@ fn to_gltf_pt(p: [f64; 3], scale: f64) -> [f32; 3] {
     let gy = (p[2] * scale) as f32;
     let gz = (-p[1] * scale) as f32;
     [
-        if gx.is_finite() { gx } else { 0.0 },
-        if gy.is_finite() { gy } else { 0.0 },
-        if gz.is_finite() { gz } else { 0.0 },
+        if gx.is_finite() && gx != 0.0 { gx } else { 0.0 },
+        if gy.is_finite() && gy != 0.0 { gy } else { 0.0 },
+        if gz.is_finite() && gz != 0.0 { gz } else { 0.0 },
     ]
 }
 
@@ -67,6 +68,890 @@ pub fn export_glb(items: &[RenderItem], unit_to_meters: f64) -> Vec<u8> {
     export_glb_rich(items, unit_to_meters, &[], None)
 }
 
+#[derive(Debug, Clone)]
+struct SolidExplodeEntry {
+    item_idx: usize,
+    object_id: String,
+    name: String,
+    layer: Option<String>,
+    role: String,
+    bbox_min: Vec3,
+    bbox_max: Vec3,
+    bbox_mm: Vec3,
+    center: Vec3,
+    volume_est: f64,
+    explode_order: usize,
+    explode_vec_mm: Vec3,
+    overhang_ratio: f64,
+    max_overhang_deg: f64,
+    bed_contact_mm2: f64,
+}
+
+fn infer_part_role(name: &str, layer: Option<&str>, is_base: bool) -> String {
+    let low = format!("{} {}", name, layer.unwrap_or("")).to_ascii_lowercase();
+    let has_any = |words: &[&str]| words.iter().any(|w| low.contains(w));
+
+    if has_any(&["fastener", "bolt", "screw", "nut", "washer", "pin", "stud", "insert", "rivet"]) {
+        "fastener".to_string()
+    } else if has_any(&["impeller", "blade", "propeller", "fan", "turbine"]) {
+        "impeller".to_string()
+    } else if has_any(&["rotor", "shaft", "spindle", "gear", "pulley", "armature"]) {
+        "rotor".to_string()
+    } else if has_any(&["cover", "lid", "cap", "top", "hood", "door", "bezel"]) {
+        "cover".to_string()
+    } else if has_any(&["housing", "enclosure", "case", "shell", "body", "casing"]) {
+        "housing".to_string()
+    } else if has_any(&[
+        "mount", "bracket", "flange", "gridfinity", "skadis", "gopro", "vesa", "din", "extrusion",
+        "clip", "holder",
+    ]) {
+        "mount".to_string()
+    } else if is_base || has_any(&["base", "chassis", "frame", "bed", "stand", "coaster", "foot"]) {
+        "base".to_string()
+    } else {
+        "part".to_string()
+    }
+}
+
+fn role_explode_tier(role: &str) -> usize {
+    match role {
+        "base" => 0,
+        "housing" => 1,
+        "rotor" | "impeller" => 2,
+        "part" | "mount" => 3,
+        "cover" => 4,
+        "fastener" => 5,
+        _ => 3,
+    }
+}
+
+#[inline]
+fn round_mm(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn bias_to_principal_axis(dir: Vec3) -> Vec3 {
+    let u = normalize(dir);
+    if length(u) < 0.5 {
+        return [0.0, 0.0, 1.0];
+    }
+    if u[0].abs() >= 0.72 {
+        [u[0].signum(), 0.0, 0.0]
+    } else if u[1].abs() >= 0.72 {
+        [0.0, u[1].signum(), 0.0]
+    } else if u[2].abs() >= 0.72 {
+        [0.0, 0.0, u[2].signum()]
+    } else {
+        u
+    }
+}
+
+#[inline]
+fn aabbs_overlap_with_margin(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3, margin: f64) -> bool {
+    (0..3).all(|k| max_a[k] + margin > min_b[k] && max_b[k] + margin > min_a[k])
+}
+
+/// Detect a shared coaxial circular hole/shaft axis between `item_a` and `item_b`.
+fn shared_coaxial_axis(item_a: &RenderItem, item_b: &RenderItem) -> Option<Vec3> {
+    for ca in &item_a.centerlines {
+        let va = sub(ca.b, ca.a);
+        if length(va) <= 1e-4 {
+            continue;
+        }
+        let ua = normalize(va);
+        for cb in &item_b.centerlines {
+            let vb = sub(cb.b, cb.a);
+            if length(vb) <= 1e-4 {
+                continue;
+            }
+            let ub = normalize(vb);
+            if dot(ua, ub).abs() < 0.96 {
+                continue;
+            }
+            let diff = sub(cb.a, ca.a);
+            let perp = sub(diff, scale(ua, dot(diff, ua)));
+            if length(perp) <= 1.5 {
+                return Some(ua);
+            }
+        }
+    }
+    None
+}
+
+/// Infer planar contact separation normal pointing from `other` toward `part`.
+fn infer_contact_separation_dir(
+    part: &SolidExplodeEntry,
+    other: &SolidExplodeEntry,
+    lint: Option<&LintReport>,
+) -> Option<Vec3> {
+    if let Some(rep) = lint {
+        for rel in &rep.relations {
+            if !matches!(rel.relation, RelationKind::Contact | RelationKind::NearGap) {
+                continue;
+            }
+            let (pt_part, pt_other) = if rel.a == part.object_id && rel.b == other.object_id {
+                (rel.point_a, rel.point_b)
+            } else if rel.b == part.object_id && rel.a == other.object_id {
+                (rel.point_b, rel.point_a)
+            } else {
+                continue;
+            };
+            let sep = sub(pt_part, pt_other);
+            if length(sep) > 1e-3 {
+                return Some(bias_to_principal_axis(sep));
+            }
+            // Flush contact (`d ~ 0`): check touching AABB faces first!
+            let face_gaps = [
+                ((part.bbox_min[2] - other.bbox_max[2]).abs(), [0.0, 0.0, 1.0]),
+                ((part.bbox_max[2] - other.bbox_min[2]).abs(), [0.0, 0.0, -1.0]),
+                ((part.bbox_min[0] - other.bbox_max[0]).abs(), [1.0, 0.0, 0.0]),
+                ((part.bbox_max[0] - other.bbox_min[0]).abs(), [-1.0, 0.0, 0.0]),
+                ((part.bbox_min[1] - other.bbox_max[1]).abs(), [0.0, 1.0, 0.0]),
+                ((part.bbox_max[1] - other.bbox_min[1]).abs(), [0.0, -1.0, 0.0]),
+            ];
+            if let Some(&(gap, nrm)) = face_gaps
+                .iter()
+                .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            {
+                if gap <= 0.5 {
+                    return Some(nrm);
+                }
+            }
+            let c_diff = sub(part.center, other.center);
+            if length(c_diff) > 1e-3 {
+                return Some(bias_to_principal_axis(c_diff));
+            }
+        }
+    }
+    None
+}
+
+fn solve_explode_plan(
+    items: &[RenderItem],
+    lint: Option<&LintReport>,
+    dfm: &DfmReport,
+) -> Vec<SolidExplodeEntry> {
+    let mut entries: Vec<SolidExplodeEntry> = Vec::new();
+    let mut global_min = [f64::INFINITY; 3];
+    let mut global_max = [f64::NEG_INFINITY; 3];
+
+    for (idx, item) in items.iter().enumerate() {
+        let Some(mesh) = &item.mesh else {
+            continue;
+        };
+        let nv = mesh.vertex_count();
+        if nv == 0 || mesh.indices.len() < 3 {
+            continue;
+        }
+        let has_valid_tri = mesh
+            .indices
+            .chunks_exact(3)
+            .any(|t| (t[0] as usize) < nv && (t[1] as usize) < nv && (t[2] as usize) < nv);
+        if !has_valid_tri {
+            continue;
+        }
+
+        let name = if item.name.trim().is_empty() {
+            format!("part_{idx}")
+        } else {
+            item.name.trim().to_string()
+        };
+        let object_id = if item.id.trim().is_empty() {
+            name.clone()
+        } else {
+            item.id.trim().to_string()
+        };
+
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for c in mesh.positions.chunks_exact(3) {
+            for k in 0..3 {
+                let v = c[k] as f64;
+                if v.is_finite() {
+                    lo[k] = lo[k].min(v);
+                    hi[k] = hi[k].max(v);
+                    global_min[k] = global_min[k].min(v);
+                    global_max[k] = global_max[k].max(v);
+                }
+            }
+        }
+        if !lo[0].is_finite() {
+            lo = [0.0; 3];
+            hi = [0.0; 3];
+        }
+
+        let mut tet_vol = 0.0_f64;
+        for tri in mesh.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let a = [
+                mesh.positions[i0 * 3] as f64,
+                mesh.positions[i0 * 3 + 1] as f64,
+                mesh.positions[i0 * 3 + 2] as f64,
+            ];
+            let b = [
+                mesh.positions[i1 * 3] as f64,
+                mesh.positions[i1 * 3 + 1] as f64,
+                mesh.positions[i1 * 3 + 2] as f64,
+            ];
+            let c = [
+                mesh.positions[i2 * 3] as f64,
+                mesh.positions[i2 * 3 + 1] as f64,
+                mesh.positions[i2 * 3 + 2] as f64,
+            ];
+            tet_vol += dot(a, cross(b, c)) / 6.0;
+        }
+        let bbox_mm = [
+            round_mm((hi[0] - lo[0]).max(0.0)),
+            round_mm((hi[1] - lo[1]).max(0.0)),
+            round_mm((hi[2] - lo[2]).max(0.0)),
+        ];
+        let vol_est = if tet_vol.abs() > 1e-6 {
+            tet_vol.abs()
+        } else {
+            (bbox_mm[0] * bbox_mm[1] * bbox_mm[2]).max(1e-3)
+        };
+        let center = [
+            0.5 * (lo[0] + hi[0]),
+            0.5 * (lo[1] + hi[1]),
+            0.5 * (lo[2] + hi[2]),
+        ];
+
+        let dfm_part = dfm
+            .parts
+            .iter()
+            .find(|p| p.id == object_id || p.name == name);
+        let overhang_ratio = dfm_part.map_or(0.0, |p| p.overhang_ratio);
+        let max_overhang_deg = dfm_part.map_or(0.0, |p| p.max_overhang_deg);
+        let bed_contact_mm2 = dfm_part.map_or(0.0, |p| p.bed_contact_area_mm2);
+
+        entries.push(SolidExplodeEntry {
+            item_idx: idx,
+            object_id,
+            name,
+            layer: item.layer.clone(),
+            role: "part".to_string(),
+            bbox_min: lo,
+            bbox_max: hi,
+            bbox_mm,
+            center,
+            volume_est: vol_est,
+            explode_order: 0,
+            explode_vec_mm: [0.0, 0.0, 0.0],
+            overhang_ratio,
+            max_overhang_deg,
+            bed_contact_mm2,
+        });
+    }
+
+    if entries.is_empty() {
+        return entries;
+    }
+
+    if entries.len() == 1 {
+        entries[0].role = infer_part_role(&entries[0].name, entries[0].layer.as_deref(), true);
+        entries[0].explode_order = 0;
+        entries[0].explode_vec_mm = [0.0, 0.0, 0.0];
+        return entries;
+    }
+
+    // Select base/core part: largest volume + resting on bed + most assembly contacts + role affinity
+    let max_vol = entries
+        .iter()
+        .map(|e| e.volume_est)
+        .fold(1e-6_f64, f64::max);
+    let mut base_pos = 0usize;
+    let mut best_base_score = f64::NEG_INFINITY;
+
+    for (i, e) in entries.iter().enumerate() {
+        let prelim_role = infer_part_role(&e.name, e.layer.as_deref(), false);
+        let role_bonus = match prelim_role.as_str() {
+            "base" | "housing" => 1.6,
+            "mount" => 0.4,
+            "cover" => -0.8,
+            "fastener" => -2.5,
+            _ => 0.0,
+        };
+        let contacts = lint.map_or(0usize, |rep| {
+            rep.relations
+                .iter()
+                .filter(|r| {
+                    matches!(r.relation, RelationKind::Contact)
+                        && (r.a == e.object_id || r.b == e.object_id)
+                })
+                .count()
+        });
+        let on_bed = if e.bbox_min[2] <= global_min[2] + 0.5 {
+            0.9
+        } else {
+            0.0
+        };
+        let score = (e.volume_est / max_vol) * 3.0 + (contacts as f64) * 0.55 + on_bed + role_bonus;
+        if score > best_base_score {
+            best_base_score = score;
+            base_pos = i;
+        }
+    }
+
+    for (i, e) in entries.iter_mut().enumerate() {
+        e.role = infer_part_role(&e.name, e.layer.as_deref(), i == base_pos);
+    }
+
+    let base_center = entries[base_pos].center;
+    let base_min_z = entries[base_pos].bbox_min[2];
+    let assembly_diag = length(sub(global_max, global_min)).max(10.0);
+    let assembly_radius = 0.5 * assembly_diag;
+    let base_stride = (0.55 * assembly_radius).max(10.0);
+    let clearance_margin = (0.08 * assembly_radius).max(2.0);
+
+    // Determine extraction unit vector for each non-base part
+    let mut dirs = vec![[0.0, 0.0, 0.0]; entries.len()];
+    for i in 0..entries.len() {
+        if i == base_pos {
+            continue;
+        }
+        // 1. Shared coaxial hole/shaft centerline with base or a larger neighbor
+        let mut chosen_dir: Option<Vec3> = shared_coaxial_axis(
+            &items[entries[i].item_idx],
+            &items[entries[base_pos].item_idx],
+        );
+        if chosen_dir.is_none() {
+            for j in 0..entries.len() {
+                if j != i && entries[j].volume_est > entries[i].volume_est {
+                    if let Some(ax) = shared_coaxial_axis(
+                        &items[entries[i].item_idx],
+                        &items[entries[j].item_idx],
+                    ) {
+                        chosen_dir = Some(ax);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(ax) = chosen_dir {
+            let rel = sub(entries[i].center, base_center);
+            let proj = dot(rel, ax);
+            let oriented = if proj < -1e-3 {
+                scale(ax, -1.0)
+            } else if proj > 1e-3 {
+                ax
+            } else if ax[2].abs() > 0.4 {
+                if ax[2] >= 0.0 { ax } else { scale(ax, -1.0) }
+            } else {
+                ax
+            };
+            dirs[i] = bias_to_principal_axis(oriented);
+            continue;
+        }
+
+        // 2. Planar contact separation normal from LintReport
+        if let Some(c_dir) = infer_contact_separation_dir(&entries[i], &entries[base_pos], lint) {
+            dirs[i] = c_dir;
+            continue;
+        }
+        let mut neighbor_contact: Option<Vec3> = None;
+        for j in 0..entries.len() {
+            if j != i && entries[j].volume_est >= entries[i].volume_est {
+                if let Some(c_dir) = infer_contact_separation_dir(&entries[i], &entries[j], lint) {
+                    neighbor_contact = Some(c_dir);
+                    break;
+                }
+            }
+        }
+        if let Some(c_dir) = neighbor_contact {
+            dirs[i] = c_dir;
+            continue;
+        }
+
+        // 3. Outward vector from base centroid biased along principal axes (±X, ±Y, +Z)
+        let mut raw = sub(entries[i].center, base_center);
+        if raw[2] < 0.0 && entries[i].bbox_min[2] >= base_min_z - 0.5 {
+            raw[2] = 0.0;
+        }
+        if length(raw) < 1e-3 {
+            dirs[i] = [0.0, 0.0, 1.0];
+        } else {
+            dirs[i] = bias_to_principal_axis(raw);
+        }
+    }
+
+    // Order non-base parts from inner to outer (e.g. rotor -> cover -> fasteners) and solve collision-free distances
+    let mut non_base: Vec<usize> = (0..entries.len()).filter(|&i| i != base_pos).collect();
+    non_base.sort_by(|&a, &b| {
+        let ta = role_explode_tier(&entries[a].role);
+        let tb = role_explode_tier(&entries[b].role);
+        let pa = dot(sub(entries[a].center, base_center), dirs[a]);
+        let pb = dot(sub(entries[b].center, base_center), dirs[b]);
+        ta.cmp(&tb)
+            .then_with(|| pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut placed_indices: Vec<usize> = vec![base_pos];
+    entries[base_pos].explode_order = 0;
+    entries[base_pos].explode_vec_mm = [0.0, 0.0, 0.0];
+
+    for (ord_idx, &pi) in non_base.iter().enumerate() {
+        let order = ord_idx + 1;
+        let dir = dirs[pi];
+
+        // Count how many already-placed non-base parts share this extraction direction ray
+        let same_axis_prior = placed_indices
+            .iter()
+            .filter(|&&pj| pj != base_pos && dot(dirs[pj], dir) > 0.85)
+            .count();
+
+        let mut dist = ((same_axis_prior + 1) as f64) * base_stride;
+        let step_inc = (0.22 * assembly_radius).max(4.0);
+
+        // Advance `dist` if exploded AABB overlaps any already-placed part's exploded AABB
+        for _ in 0..32 {
+            let cand_vec = scale(dir, dist);
+            let cand_min = add(entries[pi].bbox_min, cand_vec);
+            let cand_max = add(entries[pi].bbox_max, cand_vec);
+            let collides = placed_indices.iter().any(|&pj| {
+                let o_min = add(entries[pj].bbox_min, entries[pj].explode_vec_mm);
+                let o_max = add(entries[pj].bbox_max, entries[pj].explode_vec_mm);
+                aabbs_overlap_with_margin(cand_min, cand_max, o_min, o_max, clearance_margin)
+            });
+            if !collides {
+                break;
+            }
+            dist += step_inc;
+        }
+
+        let v = scale(dir, dist);
+        entries[pi].explode_order = order;
+        entries[pi].explode_vec_mm = [round_mm(v[0]), round_mm(v[1]), round_mm(v[2])];
+        placed_indices.push(pi);
+    }
+
+    entries
+}
+
+/// Exact squared Euclidean distance from 3D point `p` to triangle `(a, b, c)`.
+fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return dot(ap, ap);
+    }
+
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return dot(bp, bp);
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        let q = sub(p, add(a, scale(ab, v)));
+        return dot(q, q);
+    }
+
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return dot(cp, cp);
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        let q = sub(p, add(a, scale(ac, w)));
+        return dot(q, q);
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let q = sub(p, add(b, scale(sub(c, b), w)));
+        return dot(q, q);
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let q = sub(p, add(a, add(scale(ab, v), scale(ac, w))));
+    dot(q, q)
+}
+
+/// Match a 3D CAD point to the owning solid (by explicit `owner_id` or closest surface triangle + enclosing AABB).
+fn resolve_anchor_owner<'a>(
+    pt: Vec3,
+    explicit_owner: Option<&str>,
+    items: &[RenderItem],
+    solids: &'a [SolidExplodeEntry],
+) -> Option<(&'a str, &'a str)> {
+    if solids.is_empty() {
+        return None;
+    }
+    if let Some(oid) = explicit_owner {
+        if let Some(found) = solids
+            .iter()
+            .find(|s| s.object_id == oid || s.name == oid)
+        {
+            return Some((&found.object_id, &found.name));
+        }
+    }
+
+    let max_vol = solids
+        .iter()
+        .map(|s| s.volume_est)
+        .fold(1e-6_f64, f64::max);
+    let mut best: Option<(f64, &'a SolidExplodeEntry)> = None;
+
+    for s in solids {
+        let Some(mesh) = &items[s.item_idx].mesh else {
+            continue;
+        };
+        let nv = mesh.vertex_count();
+        let mut min_d2 = f64::INFINITY;
+        for tri in mesh.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let a = [
+                mesh.positions[i0 * 3] as f64,
+                mesh.positions[i0 * 3 + 1] as f64,
+                mesh.positions[i0 * 3 + 2] as f64,
+            ];
+            let b = [
+                mesh.positions[i1 * 3] as f64,
+                mesh.positions[i1 * 3 + 1] as f64,
+                mesh.positions[i1 * 3 + 2] as f64,
+            ];
+            let c = [
+                mesh.positions[i2 * 3] as f64,
+                mesh.positions[i2 * 3 + 1] as f64,
+                mesh.positions[i2 * 3 + 2] as f64,
+            ];
+            let d2 = point_triangle_dist_sq(pt, a, b, c);
+            if d2 < min_d2 {
+                min_d2 = d2;
+            }
+        }
+        if !min_d2.is_finite() {
+            continue;
+        }
+        let inside_aabb =
+            (0..3).all(|k| pt[k] >= s.bbox_min[k] - 1.0 && pt[k] <= s.bbox_max[k] + 1.0);
+        // Prefer exact surface proximity first, then enclosing AABB, with tiny tiebreak toward smaller nested parts!
+        let score = min_d2.sqrt() - (if inside_aabb { 0.25 } else { 0.0 })
+            + 0.02 * (s.volume_est / max_vol);
+        if best.is_none_or(|(b_score, _)| score < b_score) {
+            best = Some((score, s));
+        }
+    }
+    best.map(|(_, s)| (s.object_id.as_str(), s.name.as_str()))
+}
+
+/// Compute the structured `teardown` JSON summary (`parts` + `dfmSummary`) shared by `.glb` `root.extras.ceros.teardown`
+/// and `ceros inspect --teardown`.
+pub fn build_teardown_json(
+    items: &[RenderItem],
+    unit_to_meters: f64,
+    custom_anchors: &[SceneAnchor3D],
+    lint: Option<&LintReport>,
+    nozzle_mm: f64,
+) -> Value {
+    let scale_m = if unit_to_meters.is_finite() && unit_to_meters > 0.0 {
+        unit_to_meters
+    } else {
+        0.001
+    };
+    let dfm = check_printability_fdm_with_lint(items, nozzle_mm, 45.0, lint);
+    let solids = solve_explode_plan(items, lint, &dfm);
+    let (_, teardown) = build_anchors_and_teardown(items, scale_m, custom_anchors, lint, &solids, &dfm);
+    teardown
+}
+
+fn build_anchors_and_teardown(
+    items: &[RenderItem],
+    scale: f64,
+    custom_anchors: &[SceneAnchor3D],
+    lint: Option<&LintReport>,
+    solids: &[SolidExplodeEntry],
+    dfm: &DfmReport,
+) -> (Vec<Value>, Value) {
+    let mut all_anchors_json: Vec<Value> = Vec::new();
+    let mut cad_bb_min = [f64::INFINITY; 3];
+    let mut cad_bb_max = [f64::NEG_INFINITY; 3];
+    let mut has_cad_pts = false;
+
+    let mut observe_cad_pt = |p: [f64; 3]| {
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            for k in 0..3 {
+                cad_bb_min[k] = cad_bb_min[k].min(p[k]);
+                cad_bb_max[k] = cad_bb_max[k].max(p[k]);
+            }
+            has_cad_pts = true;
+        }
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        let name = if item.name.trim().is_empty() {
+            format!("item_{idx}")
+        } else {
+            item.name.trim().to_string()
+        };
+        let obj_id = if item.id.trim().is_empty() {
+            name.clone()
+        } else {
+            item.id.trim().to_string()
+        };
+
+        if let Some(mesh) = &item.mesh {
+            let nv = mesh.vertex_count();
+            if nv > 0 {
+                let mut p_min = [f64::INFINITY; 3];
+                let mut p_max = [f64::NEG_INFINITY; 3];
+                for c in mesh.positions.chunks_exact(3) {
+                    let p = [c[0] as f64, c[1] as f64, c[2] as f64];
+                    observe_cad_pt(p);
+                    for k in 0..3 {
+                        p_min[k] = p_min[k].min(p[k]);
+                        p_max[k] = p_max[k].max(p[k]);
+                    }
+                }
+                let center = [
+                    0.5 * (p_min[0] + p_max[0]),
+                    0.5 * (p_min[1] + p_max[1]),
+                    0.5 * (p_min[2] + p_max[2]),
+                ];
+                all_anchors_json.push(json!({
+                    "name": name,
+                    "label": name,
+                    "kind": "part",
+                    "point": to_gltf_pt(center, scale),
+                    "cadPoint": center,
+                    "ownerObjectId": obj_id,
+                    "ownerName": name
+                }));
+            }
+            for (hi, cl) in item.centerlines.iter().enumerate() {
+                let mid = [
+                    0.5 * (cl.a[0] + cl.b[0]),
+                    0.5 * (cl.a[1] + cl.b[1]),
+                    0.5 * (cl.a[2] + cl.b[2]),
+                ];
+                all_anchors_json.push(json!({
+                    "name": format!("{name}.hole_{hi}"),
+                    "label": format!("Ø{:.1}", cl.radius * 2.0),
+                    "kind": "hole",
+                    "point": to_gltf_pt(mid, scale),
+                    "pointB": to_gltf_pt(cl.b, scale),
+                    "cadPoint": mid,
+                    "value": cl.radius * 2.0,
+                    "ownerObjectId": obj_id,
+                    "ownerName": name
+                }));
+            }
+        } else if let Some(crv) = &item.curve {
+            if crv.positions.len() >= 6 {
+                let mut cad_len = 0.0_f64;
+                let mut prev: Option<[f64; 3]> = None;
+                for c in crv.positions.chunks_exact(3) {
+                    let p = [c[0] as f64, c[1] as f64, c[2] as f64];
+                    observe_cad_pt(p);
+                    if let Some(q) = prev {
+                        let dx = p[0] - q[0];
+                        let dy = p[1] - q[1];
+                        let dz = p[2] - q[2];
+                        cad_len += (dx * dx + dy * dy + dz * dz).sqrt();
+                    }
+                    prev = Some(p);
+                }
+                let mid_idx = (crv.positions.len() / 3) / 2;
+                let mid_cad = [
+                    crv.positions[mid_idx * 3] as f64,
+                    crv.positions[mid_idx * 3 + 1] as f64,
+                    crv.positions[mid_idx * 3 + 2] as f64,
+                ];
+                all_anchors_json.push(json!({
+                    "name": name,
+                    "label": format!("L={cad_len:.2}"),
+                    "kind": "curve",
+                    "point": to_gltf_pt(mid_cad, scale),
+                    "cadPoint": mid_cad,
+                    "value": cad_len,
+                    "ownerObjectId": obj_id,
+                    "ownerName": name
+                }));
+            }
+        }
+    }
+
+    // Custom `rs.AddAnchor(...)` & auto-mount anchors matched to their owning solid
+    for anc in custom_anchors {
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".to_string(), json!(anc.name));
+        if let Some(lbl) = &anc.label {
+            obj.insert("label".to_string(), json!(lbl));
+        }
+        obj.insert("kind".to_string(), json!(anc.kind));
+        obj.insert("point".to_string(), json!(to_gltf_pt(anc.point, scale)));
+        obj.insert("cadPoint".to_string(), json!(anc.point));
+        if let Some(pb) = anc.point_b {
+            obj.insert("pointB".to_string(), json!(to_gltf_pt(pb, scale)));
+            obj.insert("cadPointB".to_string(), json!(pb));
+        }
+        if let Some(nrm) = anc.normal {
+            obj.insert("normal".to_string(), json!(to_gltf_dir(nrm)));
+        }
+        if let Some(val) = anc.value {
+            obj.insert("value".to_string(), json!(val));
+        }
+        if let Some((owner_id, owner_name)) =
+            resolve_anchor_owner(anc.point, anc.owner_id.as_deref(), items, solids)
+        {
+            obj.insert("ownerObjectId".to_string(), json!(owner_id));
+            obj.insert("ownerName".to_string(), json!(owner_name));
+        }
+        all_anchors_json.push(Value::Object(obj));
+    }
+
+    // Automatic Bounding-Box Overall Dimension Anchors (`bbox_dx`, `bbox_dy`, `bbox_dz`)
+    if has_cad_pts {
+        let dx = cad_bb_max[0] - cad_bb_min[0];
+        let dy = cad_bb_max[1] - cad_bb_min[1];
+        let dz = cad_bb_max[2] - cad_bb_min[2];
+        if dx > 1e-4 {
+            let a = [cad_bb_min[0], cad_bb_min[1], cad_bb_min[2]];
+            let b = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
+            all_anchors_json.push(json!({
+                "name": "bbox_dx",
+                "label": format!("{dx:.2} mm"),
+                "kind": "dimension",
+                "point": to_gltf_pt(a, scale),
+                "pointB": to_gltf_pt(b, scale),
+                "cadPoint": a,
+                "cadPointB": b,
+                "value": dx
+            }));
+        }
+        if dy > 1e-4 {
+            let a = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
+            let b = [cad_bb_max[0], cad_bb_max[1], cad_bb_min[2]];
+            all_anchors_json.push(json!({
+                "name": "bbox_dy",
+                "label": format!("{dy:.2} mm"),
+                "kind": "dimension",
+                "point": to_gltf_pt(a, scale),
+                "pointB": to_gltf_pt(b, scale),
+                "cadPoint": a,
+                "cadPointB": b,
+                "value": dy
+            }));
+        }
+        if dz > 1e-4 {
+            let a = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
+            let b = [cad_bb_max[0], cad_bb_min[1], cad_bb_max[2]];
+            all_anchors_json.push(json!({
+                "name": "bbox_dz",
+                "label": format!("{dz:.2} mm"),
+                "kind": "dimension",
+                "point": to_gltf_pt(a, scale),
+                "pointB": to_gltf_pt(b, scale),
+                "cadPoint": a,
+                "cadPointB": b,
+                "value": dz
+            }));
+        }
+    }
+
+    // Live `LintReport` Collision & Minimum-Gap Witness Anchors
+    if let Some(rep) = lint {
+        let mut col_idx = 0usize;
+        let mut gap_idx = 0usize;
+        for rel in &rep.relations {
+            match rel.relation {
+                RelationKind::Intersecting => {
+                    col_idx += 1;
+                    let mid = [
+                        0.5 * (rel.point_a[0] + rel.point_b[0]),
+                        0.5 * (rel.point_a[1] + rel.point_b[1]),
+                        0.5 * (rel.point_a[2] + rel.point_b[2]),
+                    ];
+                    all_anchors_json.push(json!({
+                        "name": format!("collide_{col_idx}"),
+                        "label": format!("[!{col_idx}] COLLIDE"),
+                        "kind": "collide",
+                        "point": to_gltf_pt(mid, scale),
+                        "pointB": to_gltf_pt(rel.point_b, scale),
+                        "cadPoint": mid,
+                        "value": rel.distance
+                    }));
+                }
+                RelationKind::NearGap => {
+                    gap_idx += 1;
+                    all_anchors_json.push(json!({
+                        "name": format!("gap_{gap_idx}"),
+                        "label": format!("GAP {:.2}mm", rel.distance),
+                        "kind": "gap",
+                        "point": to_gltf_pt(rel.point_a, scale),
+                        "pointB": to_gltf_pt(rel.point_b, scale),
+                        "cadPoint": rel.point_a,
+                        "cadPointB": rel.point_b,
+                        "value": rel.distance
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Build `teardown` contract JSON
+    let parts_json: Vec<Value> = solids
+        .iter()
+        .map(|s| {
+            let owned_anchors: Vec<Value> = all_anchors_json
+                .iter()
+                .filter(|a| a.get("ownerObjectId").and_then(Value::as_str) == Some(&s.object_id))
+                .cloned()
+                .collect();
+            json!({
+                "objectId": s.object_id,
+                "name": s.name,
+                "layer": s.layer,
+                "role": s.role,
+                "bboxMm": s.bbox_mm,
+                "explodeOrder": s.explode_order,
+                "explodeVecMm": s.explode_vec_mm,
+                "overhangRatio": s.overhang_ratio,
+                "bedContactAreaMm2": s.bed_contact_mm2,
+                "anchors": owned_anchors
+            })
+        })
+        .collect();
+
+    let teardown_json = json!({
+        "parts": parts_json,
+        "dfmSummary": {
+            "pass": dfm.pass,
+            "totalOverhangRatio": dfm.total_overhang_ratio,
+            "totalBedContactMm2": dfm.total_bed_contact_mm2,
+            "warnings": dfm.warnings
+        }
+    });
+
+    (all_anchors_json, teardown_json)
+}
+
 /// Export `items` into a NURBS-enriched binary glTF 2.0 (`.glb`) buffer carrying:
 /// - Standard glTF `POSITION`, `NORMAL`, `TEXCOORD_0`, `INDICES`, and PBR materials
 /// - Custom `_CEROS_CURVATURE` (`VEC2`: `[mean_H, gauss_K]`) vertex attribute
@@ -79,11 +964,25 @@ pub fn export_glb_rich(
     custom_anchors: &[SceneAnchor3D],
     lint: Option<&LintReport>,
 ) -> Vec<u8> {
+    export_glb_rich_with_nozzle(items, unit_to_meters, custom_anchors, lint, 0.4)
+}
+
+/// Export `items` into a NURBS-, DFM-, and Explode-Teardown-enriched binary glTF 2.0 (`.glb`) buffer.
+pub fn export_glb_rich_with_nozzle(
+    items: &[RenderItem],
+    unit_to_meters: f64,
+    custom_anchors: &[SceneAnchor3D],
+    lint: Option<&LintReport>,
+    nozzle_mm: f64,
+) -> Vec<u8> {
     let scale = if unit_to_meters.is_finite() && unit_to_meters > 0.0 {
         unit_to_meters
     } else {
         1.0
     };
+
+    let dfm = check_printability_fdm_with_lint(items, nozzle_mm, 45.0, lint);
+    let solids = solve_explode_plan(items, lint, &dfm);
 
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views: Vec<Value> = Vec::new();
@@ -402,11 +1301,30 @@ pub fn export_glb_rich(
             })
             .collect();
 
+        let solid_meta = solids.iter().find(|s| s.item_idx == idx);
+        let cad_explode_mm = solid_meta.map_or([0.0, 0.0, 0.0], |s| s.explode_vec_mm);
+        let explode_order = solid_meta.map_or(0usize, |s| s.explode_order);
+        let part_role = solid_meta
+            .map(|s| s.role.clone())
+            .unwrap_or_else(|| infer_part_role(&name, item.layer.as_deref(), true));
+        let ov_ratio = solid_meta.map_or(0.0_f32, |s| s.overhang_ratio as f32);
+        let max_ov_deg = solid_meta.map_or(0.0_f32, |s| s.max_overhang_deg as f32);
+        let bed_mm2 = solid_meta.map_or(0.0_f32, |s| s.bed_contact_mm2 as f32);
+
         let mesh_ceros_extras = json!({
             "id": item.id,
             "name": name,
+            "layer": item.layer,
             "closedSolid": item.closed_solid,
             "srgb": item.color,
+            "explodeOffset": to_gltf_pt(cad_explode_mm, scale),
+            "explodeOrder": explode_order,
+            "partRole": part_role,
+            "dfm": {
+                "overhangRatio": ov_ratio,
+                "maxOverhangDeg": max_ov_deg,
+                "bedContactAreaMm2": bed_mm2
+            },
             "edges": edges_json,
             "uvCurves": uv_json,
             "controlCages": cages_json,
@@ -436,9 +1354,8 @@ pub fn export_glb_rich(
         scene_node_indices.push(node_idx);
     }
 
-    // Collect standalone 3D NURBS curves (`item.curve` when `item.mesh.is_none()`) & 3D spatial anchors
+    // Collect standalone 3D NURBS curves (`item.curve` when `item.mesh.is_none()`) & overall CAD bbox
     let mut free_curves_json: Vec<Value> = Vec::new();
-    let mut all_anchors_json: Vec<Value> = Vec::new();
     let mut cad_bb_min = [f64::INFINITY; 3];
     let mut cad_bb_max = [f64::NEG_INFINITY; 3];
     let mut has_cad_pts = false;
@@ -461,46 +1378,8 @@ pub fn export_glb_rich(
         };
 
         if let Some(mesh) = &item.mesh {
-            let nv = mesh.vertex_count();
-            if nv > 0 {
-                let mut p_min = [f64::INFINITY; 3];
-                let mut p_max = [f64::NEG_INFINITY; 3];
-                for c in mesh.positions.chunks_exact(3) {
-                    let p = [c[0] as f64, c[1] as f64, c[2] as f64];
-                    observe_cad_pt(p);
-                    for k in 0..3 {
-                        p_min[k] = p_min[k].min(p[k]);
-                        p_max[k] = p_max[k].max(p[k]);
-                    }
-                }
-                let center = [
-                    0.5 * (p_min[0] + p_max[0]),
-                    0.5 * (p_min[1] + p_max[1]),
-                    0.5 * (p_min[2] + p_max[2]),
-                ];
-                all_anchors_json.push(json!({
-                    "name": name,
-                    "label": name,
-                    "kind": "part",
-                    "point": to_gltf_pt(center, scale),
-                    "cadPoint": center
-                }));
-            }
-            for (hi, cl) in item.centerlines.iter().enumerate() {
-                let mid = [
-                    0.5 * (cl.a[0] + cl.b[0]),
-                    0.5 * (cl.a[1] + cl.b[1]),
-                    0.5 * (cl.a[2] + cl.b[2]),
-                ];
-                all_anchors_json.push(json!({
-                    "name": format!("{name}.hole_{hi}"),
-                    "label": format!("Ø{:.1}", cl.radius * 2.0),
-                    "kind": "hole",
-                    "point": to_gltf_pt(mid, scale),
-                    "pointB": to_gltf_pt(cl.b, scale),
-                    "cadPoint": mid,
-                    "value": cl.radius * 2.0
-                }));
+            for c in mesh.positions.chunks_exact(3) {
+                observe_cad_pt([c[0] as f64, c[1] as f64, c[2] as f64]);
             }
         } else if let Some(crv) = &item.curve {
             if crv.positions.len() >= 6 {
@@ -542,136 +1421,12 @@ pub fn export_glb_rich(
                     "controlPoints": cpts,
                     "lengthCad": cad_len
                 }));
-                let mid_idx = (crv.positions.len() / 3) / 2;
-                let mid_cad = [
-                    crv.positions[mid_idx * 3] as f64,
-                    crv.positions[mid_idx * 3 + 1] as f64,
-                    crv.positions[mid_idx * 3 + 2] as f64,
-                ];
-                all_anchors_json.push(json!({
-                    "name": name,
-                    "label": format!("L={cad_len:.2}"),
-                    "kind": "curve",
-                    "point": to_gltf_pt(mid_cad, scale),
-                    "cadPoint": mid_cad,
-                    "value": cad_len
-                }));
             }
         }
     }
 
-    // Custom `rs.AddAnchor(...)` points
-    for anc in custom_anchors {
-        let mut obj = serde_json::Map::new();
-        obj.insert("name".to_string(), json!(anc.name));
-        if let Some(lbl) = &anc.label {
-            obj.insert("label".to_string(), json!(lbl));
-        }
-        obj.insert("kind".to_string(), json!(anc.kind));
-        obj.insert("point".to_string(), json!(to_gltf_pt(anc.point, scale)));
-        obj.insert("cadPoint".to_string(), json!(anc.point));
-        if let Some(pb) = anc.point_b {
-            obj.insert("pointB".to_string(), json!(to_gltf_pt(pb, scale)));
-            obj.insert("cadPointB".to_string(), json!(pb));
-        }
-        if let Some(nrm) = anc.normal {
-            obj.insert("normal".to_string(), json!(to_gltf_dir(nrm)));
-        }
-        if let Some(val) = anc.value {
-            obj.insert("value".to_string(), json!(val));
-        }
-        all_anchors_json.push(Value::Object(obj));
-    }
-
-    // Automatic Bounding-Box Overall Dimension Anchors (`bbox_dx`, `bbox_dy`, `bbox_dz`)
-    if has_cad_pts {
-        let dx = cad_bb_max[0] - cad_bb_min[0];
-        let dy = cad_bb_max[1] - cad_bb_min[1];
-        let dz = cad_bb_max[2] - cad_bb_min[2];
-        if dx > 1e-4 {
-            let a = [cad_bb_min[0], cad_bb_min[1], cad_bb_min[2]];
-            let b = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
-            all_anchors_json.push(json!({
-                "name": "bbox_dx",
-                "label": format!("{dx:.2} mm"),
-                "kind": "dimension",
-                "point": to_gltf_pt(a, scale),
-                "pointB": to_gltf_pt(b, scale),
-                "cadPoint": a,
-                "cadPointB": b,
-                "value": dx
-            }));
-        }
-        if dy > 1e-4 {
-            let a = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
-            let b = [cad_bb_max[0], cad_bb_max[1], cad_bb_min[2]];
-            all_anchors_json.push(json!({
-                "name": "bbox_dy",
-                "label": format!("{dy:.2} mm"),
-                "kind": "dimension",
-                "point": to_gltf_pt(a, scale),
-                "pointB": to_gltf_pt(b, scale),
-                "cadPoint": a,
-                "cadPointB": b,
-                "value": dy
-            }));
-        }
-        if dz > 1e-4 {
-            let a = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
-            let b = [cad_bb_max[0], cad_bb_min[1], cad_bb_max[2]];
-            all_anchors_json.push(json!({
-                "name": "bbox_dz",
-                "label": format!("{dz:.2} mm"),
-                "kind": "dimension",
-                "point": to_gltf_pt(a, scale),
-                "pointB": to_gltf_pt(b, scale),
-                "cadPoint": a,
-                "cadPointB": b,
-                "value": dz
-            }));
-        }
-    }
-
-    // Live `LintReport` Collision & Minimum-Gap Witness Anchors
-    if let Some(rep) = lint {
-        let mut col_idx = 0usize;
-        let mut gap_idx = 0usize;
-        for rel in &rep.relations {
-            match rel.relation {
-                RelationKind::Intersecting => {
-                    col_idx += 1;
-                    let mid = [
-                        0.5 * (rel.point_a[0] + rel.point_b[0]),
-                        0.5 * (rel.point_a[1] + rel.point_b[1]),
-                        0.5 * (rel.point_a[2] + rel.point_b[2]),
-                    ];
-                    all_anchors_json.push(json!({
-                        "name": format!("collide_{col_idx}"),
-                        "label": format!("[!{col_idx}] COLLIDE"),
-                        "kind": "collide",
-                        "point": to_gltf_pt(mid, scale),
-                        "pointB": to_gltf_pt(rel.point_b, scale),
-                        "cadPoint": mid,
-                        "value": rel.distance
-                    }));
-                }
-                RelationKind::NearGap => {
-                    gap_idx += 1;
-                    all_anchors_json.push(json!({
-                        "name": format!("gap_{gap_idx}"),
-                        "label": format!("GAP {:.2}mm", rel.distance),
-                        "kind": "gap",
-                        "point": to_gltf_pt(rel.point_a, scale),
-                        "pointB": to_gltf_pt(rel.point_b, scale),
-                        "cadPoint": rel.point_a,
-                        "cadPointB": rel.point_b,
-                        "value": rel.distance
-                    }));
-                }
-                _ => {}
-            }
-        }
-    }
+    let (all_anchors_json, teardown_json) =
+        build_anchors_and_teardown(items, scale, custom_anchors, lint, &solids, &dfm);
 
     // Pad BIN chunk with 0x00 to 4-byte alignment.
     align4(&mut bin, 0x00);
@@ -717,7 +1472,8 @@ pub fn export_glb_rich(
                     Value::Null
                 },
                 "freeCurves": free_curves_json,
-                "anchors": all_anchors_json
+                "anchors": all_anchors_json,
+                "teardown": teardown_json
             }
         }),
     );

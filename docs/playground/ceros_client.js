@@ -291,10 +291,11 @@ export class CerosSession {
    * (or `{ tolerance, objects }` when `id` is omitted).
    * @param {string} [id]
    */
-  inspectObject(id) {
+  inspectObject(id, opts = {}) {
     return this.#callJson({
       op: "inspect_object",
       ...(id ? { id: String(id) } : {}),
+      ...(opts?.teardown ? { teardown: true } : {}),
     });
   }
 
@@ -314,8 +315,12 @@ export class CerosSession {
   /**
    * Run deterministic manifold & multi-part assembly contact-graph lint.
    */
-  lint() {
-    return this.#callJson({ op: "lint" });
+  lint(opts = {}) {
+    return this.#callJson({
+      op: "lint",
+      ...(opts?.dfm ? { dfm: String(opts.dfm) } : {}),
+      ...(opts?.overhang_deg != null ? { overhang_deg: Number(opts.overhang_deg) } : {}),
+    });
   }
 
   /**

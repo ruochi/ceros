@@ -240,9 +240,22 @@ impl McpServer {
                     Err(e) => tool_error(e.to_string()),
                 }
             }
-            "lint_scene" => {
-                let report = self.session.doc.lint();
-                tool_json(&json!(report), false)
+            "lint_scene" | "ceros_lint" => {
+                let mut payload = json!(self.session.doc.lint());
+                if let Some(dfm_mode) = args.get("dfm").and_then(Value::as_str) {
+                    if dfm_mode.trim().eq_ignore_ascii_case("fdm") {
+                        let ov = args
+                            .get("overhang_deg")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(45.0);
+                        payload["dfm"] = json!(self.session.doc.check_printability(ov));
+                    } else {
+                        return tool_error(format!(
+                            "Unsupported dfm mode \"{dfm_mode}\". Expected \"fdm\"."
+                        ));
+                    }
+                }
+                tool_json(&payload, false)
             }
             "render_views" => self.tool_render_views(args),
             "draw_blueprint" => self.tool_draw_blueprint(args),
@@ -298,8 +311,15 @@ impl McpServer {
                     "active_objects".to_string(),
                     json!(self.session.doc.all_objects().len()),
                 );
-                if run_lint {
+                let dfm_mode = args.get("dfm").and_then(Value::as_str);
+                if run_lint || dfm_mode.is_some() {
                     map.insert("lint".to_string(), json!(self.session.doc.lint()));
+                }
+                if dfm_mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("fdm")) {
+                    map.insert(
+                        "dfm".to_string(),
+                        json!(self.session.doc.check_printability(45.0)),
+                    );
                 }
                 if let Some(out_raw) = args.get("out").and_then(Value::as_str) {
                     let path = resolve_output_path(out_raw);
@@ -696,6 +716,7 @@ fn tool_definitions() -> Value {
                     "code": { "type": "string", "description": "Python or JS script body using `rs.*`." },
                     "reset": { "type": "boolean", "description": "Clear document & script variables before running." },
                     "lint": { "type": "boolean", "description": "Include manifold & pairwise assembly contact-graph lint report." },
+                    "dfm": { "type": "string", "enum": ["fdm"], "description": "Optional manufacturing DFM audit mode (\"fdm\", also implies `lint: true`)." },
                     "views": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -747,9 +768,27 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "lint_scene",
-            "title": "Lint manifold & assembly contact graph",
-            "description": "Deterministic craftsmanship audit: checks CLOSED_SOLID vs OPEN_SHELL / DEGENERATE per object and classifies pairwise assembly relations into CONTACT, INTERSECTING, NEAR_GAP, or DISJOINT.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "title": "Lint manifold, assembly contact graph & 3D-print DFM",
+            "description": "Deterministic craftsmanship & printability audit: checks CLOSED_SOLID vs OPEN_SHELL / DEGENERATE per object, classifies pairwise assembly relations into CONTACT, INTERSECTING, NEAR_GAP, or DISJOINT, and optionally runs FDM 3D-print DFM (`dfm: \"fdm\"`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dfm": { "type": "string", "enum": ["fdm"], "description": "Optional manufacturing DFM audit mode (\"fdm\")." },
+                    "overhang_deg": { "type": "number", "description": "Max self-supporting overhang angle in degrees (default 45)." }
+                }
+            }
+        },
+        {
+            "name": "ceros_lint",
+            "title": "Lint manifold, assembly contact graph & 3D-print DFM",
+            "description": "Alias for `lint_scene` supporting optional `dfm: \"fdm\"` 3D-printability audit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dfm": { "type": "string", "enum": ["fdm"], "description": "Optional manufacturing DFM audit mode (\"fdm\")." },
+                    "overhang_deg": { "type": "number", "description": "Max self-supporting overhang angle in degrees (default 45)." }
+                }
+            }
         },
         {
             "name": "render_views",

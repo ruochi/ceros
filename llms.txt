@@ -1,6 +1,6 @@
 # Ceros
 
-> Zero-GPU, pure-Rust parametric mechanical B-Rep & rational NURBS CAD engine (~2.5 MB native CLI / stdio MCP server, ~800 KB gzipped universal WASM, MIT license) built for AI agents — speaking Rhino's `rhinoscriptsyntax` (`rs.*`) + SolidWorks-style mechanical features (`AddHole`, `AddCounterboreHole`, `AddSlot`, `AddPocket`, `AddBoss`, `AddRib`, `PolarPattern`) natively in both Python and JavaScript, with a Multi-Channel `2×2` AI Visual Diagnostic Renderer (`ceros debug`, `--style diag|zebra|section|selectors`) and bidirectional `.step` / `.3dm` / `.stl` / `.obj` + `.3mf` / `.glb` / `.svg` / `.png` I/O.
+> Zero-GPU, pure-Rust parametric mechanical B-Rep & rational NURBS CAD engine (~2.5 MB native CLI / stdio MCP server, ~800 KB gzipped universal WASM, MIT license) built for AI agents — speaking Rhino's `rhinoscriptsyntax` (`rs.*`) + SolidWorks-style mechanical & 3D-printing DFM features (`PrintProfile`, `AddHole`, `AddHeatSetHole`, `AddCaptiveNutHole`, `AddSnapFit`, `AddMount`, `CheckPrintability`, `OrientForPrint`, `AddSlot`, `AddPocket`, `AddBoss`, `AddRib`, `PolarPattern`, `AddAnchor`) natively in both Python and JavaScript, with a Multi-Channel `2×2` AI Visual Diagnostic Renderer (`ceros debug`, `--style diag|zebra|section|selectors`) and bidirectional `.step` / `.3dm` / `.stl` / `.obj` + multi-object `.3mf` / `.glb` / `.svg` / `.png` I/O.
 
 ## Core Documentation
 

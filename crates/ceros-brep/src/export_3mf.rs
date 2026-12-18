@@ -145,12 +145,20 @@ fn build_3mf_model_xml(items: &[RenderItem], unit: StepUnit) -> String {
         let _ = writeln!(xml, r#"    </basematerials>"#);
 
         for (pindex, p) in parts.iter().enumerate() {
+            let escaped_name = xml_escape(&p.name);
             let _ = writeln!(
                 xml,
                 r#"    <object id="{}" name="{}" type="model" pid="1" pindex="{pindex}">"#,
                 p.obj_id,
-                xml_escape(&p.name)
+                escaped_name
             );
+            let _ = writeln!(xml, r#"      <metadatagroup>"#);
+            let _ = writeln!(
+                xml,
+                r#"        <metadata name="name">{}</metadata>"#,
+                escaped_name
+            );
+            let _ = writeln!(xml, r#"      </metadatagroup>"#);
             let _ = writeln!(xml, r#"      <mesh>"#);
             let _ = writeln!(xml, r#"        <vertices>"#);
             for &[x, y, z] in &p.vertices {
@@ -178,8 +186,22 @@ fn build_3mf_model_xml(items: &[RenderItem], unit: StepUnit) -> String {
 
     let _ = writeln!(xml, r#"  </resources>"#);
     let _ = writeln!(xml, r#"  <build>"#);
-    for p in &parts {
-        let _ = writeln!(xml, r#"    <item objectid="{}"/>"#, p.obj_id);
+    if parts.len() > 1 {
+        for p in &parts {
+            let _ = writeln!(xml, r#"    <item objectid="{}">"#, p.obj_id);
+            let _ = writeln!(xml, r#"      <metadatagroup>"#);
+            let _ = writeln!(
+                xml,
+                r#"        <metadata name="name">{}</metadata>"#,
+                xml_escape(&p.name)
+            );
+            let _ = writeln!(xml, r#"      </metadatagroup>"#);
+            let _ = writeln!(xml, r#"    </item>"#);
+        }
+    } else {
+        for p in &parts {
+            let _ = writeln!(xml, r#"    <item objectid="{}"/>"#, p.obj_id);
+        }
     }
     let _ = writeln!(xml, r#"  </build>"#);
     let _ = writeln!(xml, r#"</model>"#);

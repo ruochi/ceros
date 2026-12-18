@@ -11,3 +11,6 @@ ceros-core = { path = "../ceros-core" }
 ceros-brep = { path = "../ceros-brep" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+miniz_oxide.workspace = true

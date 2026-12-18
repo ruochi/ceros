@@ -109,9 +109,9 @@ export class CerosSession {
   dispose(): void;
   runScript(code: string, opts?: { reset?: boolean; lint?: boolean } | boolean): RunScriptResponse;
   listObjects(): Record<string, unknown>[];
-  inspectObject(id?: string): Record<string, unknown>;
+  inspectObject(id?: string, opts?: { teardown?: boolean }): Record<string, unknown>;
   measureDistance(a: string, b: string): { distance: number; pointA: number[]; pointB: number[] };
-  lint(): LintReport;
+  lint(opts?: { dfm?: "fdm"; overhang_deg?: number }): LintReport & { dfm?: Record<string, unknown> };
   checkpoint(tag: string): { action: string; tag: string; checkpoints: string[] };
   rollback(tag: string): { action: string; tag: string; active_objects: number };
   undo(): boolean;
