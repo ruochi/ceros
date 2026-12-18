@@ -46,6 +46,30 @@ pub struct FaceLabel3D {
     pub candidates: Vec<(Vec3, Vec3)>,
 }
 
+/// Detected 3D circular hole, port, or cylinder axis centerline in CAD Z-up coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Centerline3D {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f64,
+}
+
+/// Named 3D spatial anchor exported into `.glb` `extras.ceros.anchors` for live 3D-to-2D callouts & dimensions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneAnchor3D {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub kind: String,
+    pub point: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_b: Option<Vec3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<Vec3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+}
+
 /// Visual rendering & AI diagnostic style mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -153,6 +177,14 @@ pub struct RenderItem {
     pub typed_edges: Vec<TypedEdgePolyline>,
     pub uv_polylines: Vec<Vec<Vec3>>,
     pub face_labels: Vec<FaceLabel3D>,
+    /// Per-vertex `[mean_H, gauss_K]` analytical NURBS curvatures (`mesh.vertex_count() * 2`).
+    pub curvatures: Vec<f32>,
+    /// NURBS control polygon net polylines in CAD Z-up space.
+    pub control_cages: Vec<Vec<Vec3>>,
+    /// Weighted NURBS control points `[x, y, z, weight]` in CAD Z-up space.
+    pub control_points: Vec<[f64; 4]>,
+    /// Detected circular hole / port / pipe centerlines `(a, b, radius)`.
+    pub centerlines: Vec<Centerline3D>,
 }
 
 impl Default for RenderItem {
@@ -170,6 +202,10 @@ impl Default for RenderItem {
             typed_edges: Vec::new(),
             uv_polylines: Vec::new(),
             face_labels: Vec::new(),
+            curvatures: Vec::new(),
+            control_cages: Vec::new(),
+            control_points: Vec::new(),
+            centerlines: Vec::new(),
         }
     }
 }

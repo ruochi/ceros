@@ -3,11 +3,11 @@
 
 use ceros_brep::{
     brep_topology, draw_blueprint_svg, draw_blueprint_svg_with_options, export_3dm, export_3mf,
-    export_glb, export_obj, export_step, export_stl, face_region, import_3dm, import_obj,
+    export_glb_rich, export_obj, export_step, export_stl, face_region, import_3dm, import_obj,
     import_step, import_stl, is_closed_solid, lint_objects, object_distance, outward_signs,
     render_png, render_scene_png, render_scene_png_with_lint, render_styled_png, BlueprintOptions,
     ExportStepOptions, ImportReport, LintReport, ModelObject, NurbsCurve, NurbsSurface, RenderItem,
-    RenderOptions, RenderStyle, StepUnit, ViewKind,
+    RenderOptions, RenderStyle, SceneAnchor3D, StepUnit, ViewKind,
 };
 use ceros_core::errors::{fail, fail_hint, NurbsResult};
 use ceros_core::knots::rhino_knots;
@@ -63,6 +63,8 @@ fn default_tolerance() -> f64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     objects: Vec<ModelObject>,
+    #[serde(default)]
+    anchors: Vec<SceneAnchor3D>,
     #[serde(default = "default_next_id")]
     next_id: usize,
     #[serde(default = "default_tolerance")]
@@ -79,6 +81,7 @@ impl Document {
     pub fn new() -> Self {
         Self {
             objects: Vec::new(),
+            anchors: Vec::new(),
             next_id: 1,
             tolerance: DEFAULT_TOLERANCE,
         }
@@ -182,7 +185,25 @@ impl Document {
 
     pub fn clear(&mut self) {
         self.objects.clear();
+        self.anchors.clear();
         self.next_id = 1;
+    }
+
+    /// Add or overwrite a named 3D spatial anchor (`rs.AddAnchor`) exported into `.glb` `extras.ceros.anchors`.
+    pub fn set_anchor(&mut self, anchor: SceneAnchor3D) {
+        if let Some(pos) = self.anchors.iter().position(|a| a.name == anchor.name) {
+            self.anchors[pos] = anchor;
+        } else {
+            self.anchors.push(anchor);
+        }
+    }
+
+    pub fn anchors(&self) -> &[SceneAnchor3D] {
+        &self.anchors
+    }
+
+    pub fn clear_anchors(&mut self) {
+        self.anchors.clear();
     }
 
     #[inline]
@@ -555,10 +576,21 @@ impl Document {
         Ok(export_step(&objs, &opts))
     }
 
-    /// Export selected (or all) document objects to binary glTF 2.0 (`.glb`).
+    /// Export selected (or all) document objects to NURBS-enriched binary glTF 2.0 (`.glb`).
     pub fn export_glb(&self, unit: StepUnit, ids: Option<&[String]>) -> NurbsResult<Vec<u8>> {
         let items = self.render_items(ids)?;
-        Ok(export_glb(&items, unit.as_meters()))
+        let objs = self.resolve_objects(ids)?;
+        let lint = if objs.len() <= 24 {
+            Some(lint_objects(&objs, self.tolerance))
+        } else {
+            None
+        };
+        Ok(export_glb_rich(
+            &items,
+            unit.as_meters(),
+            &self.anchors,
+            lint.as_ref(),
+        ))
     }
 
     /// Export selected (or all) document objects to binary `.stl`.

@@ -34,7 +34,7 @@ pub use closest::{
     CurveProbe, FacesProbe, Hit, ObjectProbe,
 };
 pub use export_3mf::export_3mf;
-pub use export_mesh::{export_glb, export_obj, export_stl};
+pub use export_mesh::{export_glb, export_glb_rich, export_obj, export_stl};
 pub use fillet_edge::{
     brep_edges, chamfer_edge, chamfer_solid_edges, chamfer_surface_from_spine,
     duplicate_edge_curves, edge_dihedral_convex, fillet_edge, fillet_solid_edges, pick_brep_edges,
@@ -54,8 +54,8 @@ pub use objects::{
 pub use offset_solid::{offset_face, offset_surface_solid, offset_walls};
 pub use render::{
     encode_png_rgb, encode_png_rgba, render_png, render_scene_png, render_scene_png_with_lint,
-    render_styled_png, EdgeRole, FaceLabel3D, RenderItem, RenderOptions, RenderStyle,
-    TypedEdgePolyline, ViewKind, STUDIO_BG_SRGB,
+    render_styled_png, Centerline3D, EdgeRole, FaceLabel3D, RenderItem, RenderOptions,
+    RenderStyle, SceneAnchor3D, TypedEdgePolyline, ViewKind, STUDIO_BG_SRGB,
 };
 pub use shell::{pick_brep_faces, shell_solid, FaceSelector};
 pub use step::{export_step, ExportStepOptions, StepUnit};

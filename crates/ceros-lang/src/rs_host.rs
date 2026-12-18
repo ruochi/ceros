@@ -3208,6 +3208,55 @@ impl RsHost for Document {
                     Value::Number(prev[1]),
                 ]))
             }
+            "addanchor" | "setanchor" => {
+                let anc_name = ca
+                    .req(0, &["name", "id"], name, "name")?
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "anchor".to_string());
+                let pt = to_point(ca.req(1, &["point", "pt", "at"], name, "point")?, "point")?;
+                let label = ca.opt(2, &["label", "text"]).and_then(|v| {
+                    if matches!(v, Value::Null) {
+                        None
+                    } else {
+                        Some(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                    }
+                });
+                let normal = ca
+                    .opt(3, &["normal", "dir"])
+                    .filter(|v| !matches!(v, Value::Null))
+                    .map(|v| to_point(v, "normal"))
+                    .transpose()?;
+                let point_b = ca
+                    .opt(4, &["pointb", "to", "end"])
+                    .filter(|v| !matches!(v, Value::Null))
+                    .map(|v| to_point(v, "point_b"))
+                    .transpose()?;
+                let value = ca
+                    .opt(5, &["value", "val"])
+                    .filter(|v| !matches!(v, Value::Null))
+                    .map(|v| to_number(v, "value"))
+                    .transpose()?;
+                let kind = if point_b.is_some() {
+                    "dimension".to_string()
+                } else {
+                    "custom".to_string()
+                };
+                self.set_anchor(ceros_brep::SceneAnchor3D {
+                    name: anc_name.clone(),
+                    label,
+                    kind,
+                    point: pt,
+                    point_b,
+                    normal,
+                    value,
+                });
+                Ok(Value::Str(anc_name))
+            }
+            "clearanchors" => {
+                self.clear_anchors();
+                Ok(Value::Bool(true))
+            }
             "isobject" => {
                 let v = ca.req(0, &["ref", "objectid"], name, "ref")?;
                 Ok(Value::Bool(try_resolve_obj(self, v).is_some()))

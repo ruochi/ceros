@@ -13,7 +13,8 @@ use ceros_core::knots::{normalize_knot_input, validate_knots};
 use ceros_core::measure::{is_curve_closed, surface_closest_param};
 use ceros_core::mesh_types::{MeshData, PolylineData, TessellateOptions};
 use ceros_core::surface::{
-    surface_derivs, surface_domain_u, surface_domain_v, surface_point, SurfaceData,
+    surface_curvatures, surface_derivs, surface_domain_u, surface_domain_v, surface_point,
+    SurfaceData,
 };
 use ceros_core::tessellate::{default_tolerance, safe_normal, tessellate_curve, tessellate_surface};
 use ceros_core::vec::{
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::brep::{face_region, face_sample, is_closed_solid, outward_signs};
 use crate::fillet_edge::{brep_edges, EdgeKind};
-use crate::render::{EdgeRole, FaceLabel3D, RenderItem, TypedEdgePolyline};
+use crate::render::{Centerline3D, EdgeRole, FaceLabel3D, RenderItem, TypedEdgePolyline};
 
 const fn default_metallic() -> f32 {
     0.12
@@ -701,9 +702,18 @@ impl ModelObject {
                 };
                 let color = attrs.color.unwrap_or([0x24, 0x30, 0x40]);
                 let poly = tessellate_curve(&c.data, opts);
-                RenderItem::from_curve(display_name, poly, color)
+                let cage_pts = c.points();
+                let mut item = RenderItem::from_curve(display_name, poly, color)
                     .with_id(obj_id)
-                    .with_material(attrs.metallic, attrs.roughness)
+                    .with_material(attrs.metallic, attrs.roughness);
+                if cage_pts.len() >= 2 {
+                    item.control_cages.push(cage_pts);
+                }
+                for &h in &c.data.cv {
+                    let p = from_homogeneous(h);
+                    item.control_points.push([p[0], p[1], p[2], h[3]]);
+                }
+                item
             }
             Self::Surface(s) => {
                 let faces = std::slice::from_ref(s);
@@ -723,16 +733,25 @@ impl ModelObject {
                 if signs[0] < 0.0 {
                     flip_mesh_normals(&mut mesh);
                 }
-                RenderItem::from_mesh(display_name, mesh, color)
+                let curvatures = compute_face_mesh_curvatures(&s.data, &mesh, signs[0]);
+                let (control_cages, control_points) = extract_surface_control_nets(faces, true);
+                let centerlines = detect_circular_centerlines(&typed_edges, tol);
+                let mut item = RenderItem::from_mesh(display_name, mesh, color)
                     .with_id(obj_id)
                     .with_material(attrs.metallic, attrs.roughness)
                     .with_edges(edge_polylines)
-                    .with_diagnostics(closed, typed_edges, uv_polylines, face_labels)
+                    .with_diagnostics(closed, typed_edges, uv_polylines, face_labels);
+                item.curvatures = curvatures;
+                item.control_cages = control_cages;
+                item.control_points = control_points;
+                item.centerlines = centerlines;
+                item
             }
             Self::PolySurface(p) => {
                 let color = attrs.color.unwrap_or([0x8C, 0x9E, 0xB2]);
                 let (closed, signs, edge_polylines, typed_edges, uv_polylines, face_labels) =
                     extract_brep_diagnostics(&p.surfaces, tol);
+                let mut curvatures = Vec::new();
                 let meshes: Vec<MeshData> = p
                     .surfaces
                     .iter()
@@ -751,18 +770,28 @@ impl ModelObject {
                                 max_divisions: None,
                             },
                         );
-                        if signs.get(fi).copied().unwrap_or(1.0) < 0.0 {
+                        let sg = signs.get(fi).copied().unwrap_or(1.0);
+                        if sg < 0.0 {
                             flip_mesh_normals(&mut m);
                         }
+                        curvatures.extend_from_slice(&compute_face_mesh_curvatures(&s.data, &m, sg));
                         m
                     })
                     .collect();
                 let mesh = MeshData::merge(&meshes);
-                RenderItem::from_mesh(display_name, mesh, color)
+                let (control_cages, control_points) =
+                    extract_surface_control_nets(&p.surfaces, false);
+                let centerlines = detect_circular_centerlines(&typed_edges, tol);
+                let mut item = RenderItem::from_mesh(display_name, mesh, color)
                     .with_id(obj_id)
                     .with_material(attrs.metallic, attrs.roughness)
                     .with_edges(edge_polylines)
-                    .with_diagnostics(closed, typed_edges, uv_polylines, face_labels)
+                    .with_diagnostics(closed, typed_edges, uv_polylines, face_labels);
+                item.curvatures = curvatures;
+                item.control_cages = control_cages;
+                item.control_points = control_points;
+                item.centerlines = centerlines;
+                item
             }
         }
     }
@@ -1015,4 +1044,260 @@ fn collect_trimmed_isocurve<F>(
     if cur.len() >= 2 {
         out.push(cur);
     }
+}
+
+fn compute_face_mesh_curvatures(s: &SurfaceData, m: &MeshData, sign: f64) -> Vec<f32> {
+    let nv = m.vertex_count();
+    if nv == 0 || m.uvs.len() != nv * 2 {
+        return vec![0.0; nv * 2];
+    }
+    let [u0, u1] = surface_domain_u(s);
+    let [v0, v1] = surface_domain_v(s);
+    let mut out = Vec::with_capacity(nv * 2);
+    for uv in m.uvs.chunks_exact(2) {
+        let u = u0 + (u1 - u0) * (uv[0] as f64).clamp(0.0, 1.0);
+        let v = v0 + (v1 - v0) * (uv[1] as f64).clamp(0.0, 1.0);
+        let [h, k] = surface_curvatures(s, u, v, sign);
+        out.push(h);
+        out.push(k);
+    }
+    out
+}
+
+fn extract_surface_control_nets(
+    faces: &[NurbsSurface],
+    include_planar_single: bool,
+) -> (Vec<Vec<Vec3>>, Vec<[f64; 4]>) {
+    let mut cages: Vec<Vec<Vec3>> = Vec::new();
+    let mut cpts: Vec<[f64; 4]> = Vec::new();
+
+    for f in faces {
+        let sd = &f.data;
+        let is_rational = sd
+            .cv
+            .iter()
+            .flatten()
+            .any(|h| (h[3] - 1.0).abs() > 1e-5);
+        let is_curved = sd.degree_u >= 2 || sd.degree_v >= 2 || is_rational;
+        if !include_planar_single && !is_curved {
+            continue;
+        }
+        let rows = sd.cv.len();
+        if rows == 0 {
+            continue;
+        }
+        let cols = sd.cv[0].len();
+        if cols == 0 {
+            continue;
+        }
+
+        // Control net rows (constant u-index, varying v-index)
+        let row_step = if rows > 16 { (rows / 8).max(1) } else { 1 };
+        let col_step = if cols > 16 { (cols / 8).max(1) } else { 1 };
+
+        for r in (0..rows).step_by(row_step) {
+            let line: Vec<Vec3> = sd.cv[r].iter().map(|&h| from_homogeneous(h)).collect();
+            if line.len() >= 2 {
+                cages.push(line);
+            }
+        }
+        if (rows - 1) % row_step != 0 {
+            let line: Vec<Vec3> = sd.cv[rows - 1].iter().map(|&h| from_homogeneous(h)).collect();
+            if line.len() >= 2 {
+                cages.push(line);
+            }
+        }
+
+        for c in (0..cols).step_by(col_step) {
+            let line: Vec<Vec3> = (0..rows).map(|r| from_homogeneous(sd.cv[r][c])).collect();
+            if line.len() >= 2 {
+                cages.push(line);
+            }
+        }
+        if (cols - 1) % col_step != 0 {
+            let line: Vec<Vec3> = (0..rows)
+                .map(|r| from_homogeneous(sd.cv[r][cols - 1]))
+                .collect();
+            if line.len() >= 2 {
+                cages.push(line);
+            }
+        }
+
+        for r in (0..rows).step_by(row_step) {
+            for c in (0..cols).step_by(col_step) {
+                let h = sd.cv[r][c];
+                let p = from_homogeneous(h);
+                if !cpts.iter().any(|q| {
+                    distance([q[0], q[1], q[2]], p) < 1e-4 && (q[3] - h[3]).abs() < 1e-4
+                }) && cpts.len() < 256
+                {
+                    cpts.push([p[0], p[1], p[2], h[3]]);
+                }
+            }
+        }
+    }
+
+    (cages, cpts)
+}
+
+fn detect_circular_centerlines(typed_edges: &[TypedEdgePolyline], tol: f64) -> Vec<Centerline3D> {
+    struct CircleLoop {
+        center: Vec3,
+        normal: Vec3,
+        radius: f64,
+    }
+
+    let mut circles: Vec<CircleLoop> = Vec::new();
+    for te in typed_edges {
+        if matches!(te.role, EdgeRole::Seam) || te.points.len() < 9 {
+            continue;
+        }
+        let first = te.points[0];
+        let last = *te.points.last().unwrap();
+        if distance(first, last) > (tol * 25.0).max(0.15) {
+            continue;
+        }
+        let ring = &te.points[..te.points.len() - 1];
+        let n = ring.len();
+        let mut cx = 0.0;
+        let mut cy = 0.0;
+        let mut cz = 0.0;
+        for p in ring {
+            cx += p[0];
+            cy += p[1];
+            cz += p[2];
+        }
+        let center = [cx / n as f64, cy / n as f64, cz / n as f64];
+        let mut r_sum = 0.0;
+        let mut r_min = f64::INFINITY;
+        let mut r_max = 0.0_f64;
+        for p in ring {
+            let d = distance(*p, center);
+            r_sum += d;
+            r_min = r_min.min(d);
+            r_max = r_max.max(d);
+        }
+        let radius = r_sum / n as f64;
+        if radius < 0.4 || (r_max - r_min) > (radius * 0.045).max(tol * 8.0) {
+            continue;
+        }
+
+        // Plane normal from quarter-turn spokes
+        let p0 = ring[0];
+        let p1 = ring[n / 4];
+        let v0 = [p0[0] - center[0], p0[1] - center[1], p0[2] - center[2]];
+        let v1 = [p1[0] - center[0], p1[1] - center[1], p1[2] - center[2]];
+        let cr = ceros_core::vec::cross(v0, v1);
+        let cr_len = ceros_core::vec::length(cr);
+        if cr_len <= 1e-6 {
+            continue;
+        }
+        let normal = [cr[0] / cr_len, cr[1] / cr_len, cr[2] / cr_len];
+
+        let max_plane_err = ring
+            .iter()
+            .map(|p| {
+                ((p[0] - center[0]) * normal[0]
+                    + (p[1] - center[1]) * normal[1]
+                    + (p[2] - center[2]) * normal[2])
+                    .abs()
+            })
+            .fold(0.0_f64, f64::max);
+        if max_plane_err > (radius * 0.04).max(tol * 6.0) {
+            continue;
+        }
+
+        // Deduplicate coincident circles
+        if circles.iter().any(|c| {
+            distance(c.center, center) < 0.25 && (c.radius - radius).abs() < 0.25
+        }) {
+            continue;
+        }
+        circles.push(CircleLoop {
+            center,
+            normal,
+            radius,
+        });
+    }
+
+    let mut used = vec![false; circles.len()];
+    let mut out = Vec::new();
+    for i in 0..circles.len() {
+        if used[i] {
+            continue;
+        }
+        let ci = &circles[i];
+        let mut best_j: Option<usize> = None;
+        let mut best_axial = f64::INFINITY;
+        for j in (i + 1)..circles.len() {
+            if used[j] {
+                continue;
+            }
+            let cj = &circles[j];
+            if (ci.radius - cj.radius).abs() > (ci.radius * 0.06).max(0.35) {
+                continue;
+            }
+            if dot(ci.normal, cj.normal).abs() < 0.985 {
+                continue;
+            }
+            let delta = [
+                cj.center[0] - ci.center[0],
+                cj.center[1] - ci.center[1],
+                cj.center[2] - ci.center[2],
+            ];
+            let axial = dot(delta, ci.normal);
+            let perp = ceros_core::vec::length([
+                delta[0] - axial * ci.normal[0],
+                delta[1] - axial * ci.normal[1],
+                delta[2] - axial * ci.normal[2],
+            ]);
+            if perp <= (ci.radius * 0.08).max(0.4) && axial.abs() > 0.5 && axial.abs() < best_axial
+            {
+                best_axial = axial.abs();
+                best_j = Some(j);
+            }
+        }
+
+        if let Some(j) = best_j {
+            used[i] = true;
+            used[j] = true;
+            let cj = &circles[j];
+            let dir = normalize([
+                cj.center[0] - ci.center[0],
+                cj.center[1] - ci.center[1],
+                cj.center[2] - ci.center[2],
+            ]);
+            let ext = (ci.radius * 0.35).clamp(1.5, 10.0);
+            out.push(Centerline3D {
+                a: [
+                    ci.center[0] - dir[0] * ext,
+                    ci.center[1] - dir[1] * ext,
+                    ci.center[2] - dir[2] * ext,
+                ],
+                b: [
+                    cj.center[0] + dir[0] * ext,
+                    cj.center[1] + dir[1] * ext,
+                    cj.center[2] + dir[2] * ext,
+                ],
+                radius: 0.5 * (ci.radius + cj.radius),
+            });
+        } else {
+            used[i] = true;
+            let ext = (ci.radius * 0.35).clamp(1.5, 8.0);
+            out.push(Centerline3D {
+                a: [
+                    ci.center[0] - ci.normal[0] * ext,
+                    ci.center[1] - ci.normal[1] * ext,
+                    ci.center[2] - ci.normal[2] * ext,
+                ],
+                b: [
+                    ci.center[0] + ci.normal[0] * ext,
+                    ci.center[1] + ci.normal[1] * ext,
+                    ci.center[2] + ci.normal[2] * ext,
+                ],
+                radius: ci.radius,
+            });
+        }
+    }
+    out
 }

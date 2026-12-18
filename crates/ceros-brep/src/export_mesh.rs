@@ -1,7 +1,9 @@
 //! Pure-Rust binary glTF 2.0 (`.glb`), binary `.stl`, and Wavefront `.obj` mesh/curve exporters.
 
+use crate::lint::{LintReport, RelationKind};
 use crate::render::{
-    compute_or_validate_normals, srgb_u8_to_linear, v3_cross, v3_normalize, v3_sub, RenderItem,
+    compute_or_validate_normals, srgb_u8_to_linear, v3_cross, v3_normalize, v3_sub, EdgeRole,
+    RenderItem, SceneAnchor3D,
 };
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -16,13 +18,67 @@ const GLTF_ELEMENT_ARRAY_BUFFER: u32 = 34963;
 const GLTF_FLOAT: u32 = 5126;
 const GLTF_UNSIGNED_INT: u32 = 5125;
 
+#[inline]
+fn to_gltf_pt(p: [f64; 3], scale: f64) -> [f32; 3] {
+    let gx = (p[0] * scale) as f32;
+    let gy = (p[2] * scale) as f32;
+    let gz = (-p[1] * scale) as f32;
+    [
+        if gx.is_finite() { gx } else { 0.0 },
+        if gy.is_finite() { gy } else { 0.0 },
+        if gz.is_finite() { gz } else { 0.0 },
+    ]
+}
+
+#[inline]
+fn to_gltf_dir(n: [f64; 3]) -> [f32; 3] {
+    let gx = n[0] as f32;
+    let gy = n[2] as f32;
+    let gz = (-n[1]) as f32;
+    let len = (gx * gx + gy * gy + gz * gz).sqrt();
+    if len > 1e-6 && len.is_finite() {
+        [gx / len, gy / len, gz / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn flat_gltf_poly(pts: &[[f64; 3]], scale: f64) -> Vec<f32> {
+    let mut out = Vec::with_capacity(pts.len() * 3);
+    for &p in pts {
+        let g = to_gltf_pt(p, scale);
+        out.extend_from_slice(&g);
+    }
+    out
+}
+
+fn edge_role_str(role: EdgeRole) -> &'static str {
+    match role {
+        EdgeRole::Sharp => "sharp",
+        EdgeRole::Tangent => "tangent",
+        EdgeRole::Seam => "seam",
+        EdgeRole::Naked => "naked",
+        EdgeRole::NonManifold => "non_manifold",
+    }
+}
+
 /// Export `items` into a valid binary glTF 2.0 (`.glb`) buffer.
-///
-/// Converts Rhino Z-up coordinates `(x, y, z)` into glTF right-handed Y-up `(x, z, -y)`
-/// scaled by `unit_to_meters`, preserving named nodes/meshes, `pbrMetallicRoughness`
-/// materials (linear sRGB `baseColorFactor`, `metallicFactor`, `roughnessFactor`),
-/// and `POSITION`, `NORMAL`, (optional `TEXCOORD_0`), and `INDICES` accessors with exact `min`/`max`.
 pub fn export_glb(items: &[RenderItem], unit_to_meters: f64) -> Vec<u8> {
+    export_glb_rich(items, unit_to_meters, &[], None)
+}
+
+/// Export `items` into a NURBS-enriched binary glTF 2.0 (`.glb`) buffer carrying:
+/// - Standard glTF `POSITION`, `NORMAL`, `TEXCOORD_0`, `INDICES`, and PBR materials
+/// - Custom `_CEROS_CURVATURE` (`VEC2`: `[mean_H, gauss_K]`) vertex attribute
+/// - Per-mesh & root `extras.ceros` topology (`edges`, `uvCurves`, `controlCages`,
+///   `controlPoints`, `centerlines`, `freeCurves`, and `anchors` including custom
+///   `rs.AddAnchor`, part centroids, circular features, bbox dimensions, and `LintReport` witnesses).
+pub fn export_glb_rich(
+    items: &[RenderItem],
+    unit_to_meters: f64,
+    custom_anchors: &[SceneAnchor3D],
+    lint: Option<&LintReport>,
+) -> Vec<u8> {
     let scale = if unit_to_meters.is_finite() && unit_to_meters > 0.0 {
         unit_to_meters
     } else {
@@ -191,6 +247,45 @@ pub fn export_glb(items: &[RenderItem], unit_to_meters: f64) -> Vec<u8> {
             None
         };
 
+        // 3b. Optional _CEROS_CURVATURE (`VEC2`: `[mean_H, gauss_K]`) per-vertex analytical NURBS curvature
+        let curv_acc = if item.curvatures.len() == nv * 2 {
+            align4(&mut bin, 0x00);
+            let c_offset = bin.len();
+            let mut c_min = [f32::INFINITY; 2];
+            let mut c_max = [f32::NEG_INFINITY; 2];
+            for c in item.curvatures.chunks_exact(2) {
+                let h = if c[0].is_finite() { c[0] } else { 0.0 };
+                let k = if c[1].is_finite() { c[1] } else { 0.0 };
+                c_min[0] = c_min[0].min(h);
+                c_min[1] = c_min[1].min(k);
+                c_max[0] = c_max[0].max(h);
+                c_max[1] = c_max[1].max(k);
+                bin.extend_from_slice(&h.to_le_bytes());
+                bin.extend_from_slice(&k.to_le_bytes());
+            }
+            let c_len = bin.len() - c_offset;
+            let c_bv = buffer_views.len();
+            buffer_views.push(json!({
+                "buffer": 0,
+                "byteOffset": c_offset,
+                "byteLength": c_len,
+                "target": GLTF_ARRAY_BUFFER
+            }));
+            let acc_idx = accessors.len();
+            accessors.push(json!({
+                "bufferView": c_bv,
+                "byteOffset": 0,
+                "componentType": GLTF_FLOAT,
+                "count": nv,
+                "type": "VEC2",
+                "min": [c_min[0], c_min[1]],
+                "max": [c_max[0], c_max[1]]
+            }));
+            Some(acc_idx)
+        } else {
+            None
+        };
+
         // 4. INDICES bufferView + accessor
         align4(&mut bin, 0x00);
         let idx_offset = bin.len();
@@ -233,13 +328,91 @@ pub fn export_glb(items: &[RenderItem], unit_to_meters: f64) -> Vec<u8> {
             }
         }));
 
-        // 6. Mesh & Scene Node
+        // 6. Mesh & Scene Node (+ NURBS/B-Rep `extras.ceros` topology channels!)
         let mut attrs = serde_json::Map::new();
         attrs.insert("POSITION".to_string(), json!(pos_acc));
         attrs.insert("NORMAL".to_string(), json!(norm_acc));
         if let Some(tc_acc) = uv_acc {
             attrs.insert("TEXCOORD_0".to_string(), json!(tc_acc));
         }
+        if let Some(cv_acc) = curv_acc {
+            attrs.insert("_CEROS_CURVATURE".to_string(), json!(cv_acc));
+        }
+
+        let edges_json: Vec<Value> = if !item.typed_edges.is_empty() {
+            item.typed_edges
+                .iter()
+                .filter(|te| te.points.len() >= 2)
+                .map(|te| {
+                    json!({
+                        "index": te.edge_index,
+                        "role": edge_role_str(te.role),
+                        "points": flat_gltf_poly(&te.points, scale)
+                    })
+                })
+                .collect()
+        } else {
+            item.edge_polylines
+                .iter()
+                .filter(|pl| pl.len() >= 2)
+                .enumerate()
+                .map(|(ei, pl)| {
+                    json!({
+                        "index": ei,
+                        "role": "sharp",
+                        "points": flat_gltf_poly(pl, scale)
+                    })
+                })
+                .collect()
+        };
+
+        let uv_json: Vec<Value> = item
+            .uv_polylines
+            .iter()
+            .filter(|pl| pl.len() >= 2)
+            .map(|pl| json!(flat_gltf_poly(pl, scale)))
+            .collect();
+
+        let cages_json: Vec<Value> = item
+            .control_cages
+            .iter()
+            .filter(|pl| pl.len() >= 2)
+            .map(|pl| json!(flat_gltf_poly(pl, scale)))
+            .collect();
+
+        let cpts_json: Vec<Value> = item
+            .control_points
+            .iter()
+            .map(|cp| {
+                let g = to_gltf_pt([cp[0], cp[1], cp[2]], scale);
+                json!([g[0], g[1], g[2], cp[3] as f32])
+            })
+            .collect();
+
+        let cl_json: Vec<Value> = item
+            .centerlines
+            .iter()
+            .map(|cl| {
+                json!({
+                    "a": to_gltf_pt(cl.a, scale),
+                    "b": to_gltf_pt(cl.b, scale),
+                    "radius": (cl.radius * scale) as f32,
+                    "diameterCad": (cl.radius * 2.0) as f32
+                })
+            })
+            .collect();
+
+        let mesh_ceros_extras = json!({
+            "id": item.id,
+            "name": name,
+            "closedSolid": item.closed_solid,
+            "srgb": item.color,
+            "edges": edges_json,
+            "uvCurves": uv_json,
+            "controlCages": cages_json,
+            "controlPoints": cpts_json,
+            "centerlines": cl_json
+        });
 
         let mesh_idx = meshes.len();
         meshes.push(json!({
@@ -249,7 +422,10 @@ pub fn export_glb(items: &[RenderItem], unit_to_meters: f64) -> Vec<u8> {
                 "indices": idx_acc,
                 "material": mat_idx,
                 "mode": 4
-            }]
+            }],
+            "extras": {
+                "ceros": mesh_ceros_extras
+            }
         }));
 
         let node_idx = nodes.len();
@@ -258,6 +434,243 @@ pub fn export_glb(items: &[RenderItem], unit_to_meters: f64) -> Vec<u8> {
             "mesh": mesh_idx
         }));
         scene_node_indices.push(node_idx);
+    }
+
+    // Collect standalone 3D NURBS curves (`item.curve` when `item.mesh.is_none()`) & 3D spatial anchors
+    let mut free_curves_json: Vec<Value> = Vec::new();
+    let mut all_anchors_json: Vec<Value> = Vec::new();
+    let mut cad_bb_min = [f64::INFINITY; 3];
+    let mut cad_bb_max = [f64::NEG_INFINITY; 3];
+    let mut has_cad_pts = false;
+
+    let mut observe_cad_pt = |p: [f64; 3]| {
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            for k in 0..3 {
+                cad_bb_min[k] = cad_bb_min[k].min(p[k]);
+                cad_bb_max[k] = cad_bb_max[k].max(p[k]);
+            }
+            has_cad_pts = true;
+        }
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        let name = if item.name.trim().is_empty() {
+            format!("item_{idx}")
+        } else {
+            item.name.trim().to_string()
+        };
+
+        if let Some(mesh) = &item.mesh {
+            let nv = mesh.vertex_count();
+            if nv > 0 {
+                let mut p_min = [f64::INFINITY; 3];
+                let mut p_max = [f64::NEG_INFINITY; 3];
+                for c in mesh.positions.chunks_exact(3) {
+                    let p = [c[0] as f64, c[1] as f64, c[2] as f64];
+                    observe_cad_pt(p);
+                    for k in 0..3 {
+                        p_min[k] = p_min[k].min(p[k]);
+                        p_max[k] = p_max[k].max(p[k]);
+                    }
+                }
+                let center = [
+                    0.5 * (p_min[0] + p_max[0]),
+                    0.5 * (p_min[1] + p_max[1]),
+                    0.5 * (p_min[2] + p_max[2]),
+                ];
+                all_anchors_json.push(json!({
+                    "name": name,
+                    "label": name,
+                    "kind": "part",
+                    "point": to_gltf_pt(center, scale),
+                    "cadPoint": center
+                }));
+            }
+            for (hi, cl) in item.centerlines.iter().enumerate() {
+                let mid = [
+                    0.5 * (cl.a[0] + cl.b[0]),
+                    0.5 * (cl.a[1] + cl.b[1]),
+                    0.5 * (cl.a[2] + cl.b[2]),
+                ];
+                all_anchors_json.push(json!({
+                    "name": format!("{name}.hole_{hi}"),
+                    "label": format!("Ø{:.1}", cl.radius * 2.0),
+                    "kind": "hole",
+                    "point": to_gltf_pt(mid, scale),
+                    "pointB": to_gltf_pt(cl.b, scale),
+                    "cadPoint": mid,
+                    "value": cl.radius * 2.0
+                }));
+            }
+        } else if let Some(crv) = &item.curve {
+            if crv.positions.len() >= 6 {
+                let mut g_pts = Vec::with_capacity(crv.positions.len());
+                let mut cad_len = 0.0_f64;
+                let mut prev: Option<[f64; 3]> = None;
+                for c in crv.positions.chunks_exact(3) {
+                    let p = [c[0] as f64, c[1] as f64, c[2] as f64];
+                    observe_cad_pt(p);
+                    if let Some(q) = prev {
+                        let dx = p[0] - q[0];
+                        let dy = p[1] - q[1];
+                        let dz = p[2] - q[2];
+                        cad_len += (dx * dx + dy * dy + dz * dz).sqrt();
+                    }
+                    prev = Some(p);
+                    g_pts.extend_from_slice(&to_gltf_pt(p, scale));
+                }
+                let cages: Vec<Value> = item
+                    .control_cages
+                    .iter()
+                    .filter(|pl| pl.len() >= 2)
+                    .map(|pl| json!(flat_gltf_poly(pl, scale)))
+                    .collect();
+                let cpts: Vec<Value> = item
+                    .control_points
+                    .iter()
+                    .map(|cp| {
+                        let g = to_gltf_pt([cp[0], cp[1], cp[2]], scale);
+                        json!([g[0], g[1], g[2], cp[3] as f32])
+                    })
+                    .collect();
+                free_curves_json.push(json!({
+                    "id": item.id,
+                    "name": name,
+                    "srgb": item.color,
+                    "points": g_pts,
+                    "controlCages": cages,
+                    "controlPoints": cpts,
+                    "lengthCad": cad_len
+                }));
+                let mid_idx = (crv.positions.len() / 3) / 2;
+                let mid_cad = [
+                    crv.positions[mid_idx * 3] as f64,
+                    crv.positions[mid_idx * 3 + 1] as f64,
+                    crv.positions[mid_idx * 3 + 2] as f64,
+                ];
+                all_anchors_json.push(json!({
+                    "name": name,
+                    "label": format!("L={cad_len:.2}"),
+                    "kind": "curve",
+                    "point": to_gltf_pt(mid_cad, scale),
+                    "cadPoint": mid_cad,
+                    "value": cad_len
+                }));
+            }
+        }
+    }
+
+    // Custom `rs.AddAnchor(...)` points
+    for anc in custom_anchors {
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".to_string(), json!(anc.name));
+        if let Some(lbl) = &anc.label {
+            obj.insert("label".to_string(), json!(lbl));
+        }
+        obj.insert("kind".to_string(), json!(anc.kind));
+        obj.insert("point".to_string(), json!(to_gltf_pt(anc.point, scale)));
+        obj.insert("cadPoint".to_string(), json!(anc.point));
+        if let Some(pb) = anc.point_b {
+            obj.insert("pointB".to_string(), json!(to_gltf_pt(pb, scale)));
+            obj.insert("cadPointB".to_string(), json!(pb));
+        }
+        if let Some(nrm) = anc.normal {
+            obj.insert("normal".to_string(), json!(to_gltf_dir(nrm)));
+        }
+        if let Some(val) = anc.value {
+            obj.insert("value".to_string(), json!(val));
+        }
+        all_anchors_json.push(Value::Object(obj));
+    }
+
+    // Automatic Bounding-Box Overall Dimension Anchors (`bbox_dx`, `bbox_dy`, `bbox_dz`)
+    if has_cad_pts {
+        let dx = cad_bb_max[0] - cad_bb_min[0];
+        let dy = cad_bb_max[1] - cad_bb_min[1];
+        let dz = cad_bb_max[2] - cad_bb_min[2];
+        if dx > 1e-4 {
+            let a = [cad_bb_min[0], cad_bb_min[1], cad_bb_min[2]];
+            let b = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
+            all_anchors_json.push(json!({
+                "name": "bbox_dx",
+                "label": format!("{dx:.2} mm"),
+                "kind": "dimension",
+                "point": to_gltf_pt(a, scale),
+                "pointB": to_gltf_pt(b, scale),
+                "cadPoint": a,
+                "cadPointB": b,
+                "value": dx
+            }));
+        }
+        if dy > 1e-4 {
+            let a = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
+            let b = [cad_bb_max[0], cad_bb_max[1], cad_bb_min[2]];
+            all_anchors_json.push(json!({
+                "name": "bbox_dy",
+                "label": format!("{dy:.2} mm"),
+                "kind": "dimension",
+                "point": to_gltf_pt(a, scale),
+                "pointB": to_gltf_pt(b, scale),
+                "cadPoint": a,
+                "cadPointB": b,
+                "value": dy
+            }));
+        }
+        if dz > 1e-4 {
+            let a = [cad_bb_max[0], cad_bb_min[1], cad_bb_min[2]];
+            let b = [cad_bb_max[0], cad_bb_min[1], cad_bb_max[2]];
+            all_anchors_json.push(json!({
+                "name": "bbox_dz",
+                "label": format!("{dz:.2} mm"),
+                "kind": "dimension",
+                "point": to_gltf_pt(a, scale),
+                "pointB": to_gltf_pt(b, scale),
+                "cadPoint": a,
+                "cadPointB": b,
+                "value": dz
+            }));
+        }
+    }
+
+    // Live `LintReport` Collision & Minimum-Gap Witness Anchors
+    if let Some(rep) = lint {
+        let mut col_idx = 0usize;
+        let mut gap_idx = 0usize;
+        for rel in &rep.relations {
+            match rel.relation {
+                RelationKind::Intersecting => {
+                    col_idx += 1;
+                    let mid = [
+                        0.5 * (rel.point_a[0] + rel.point_b[0]),
+                        0.5 * (rel.point_a[1] + rel.point_b[1]),
+                        0.5 * (rel.point_a[2] + rel.point_b[2]),
+                    ];
+                    all_anchors_json.push(json!({
+                        "name": format!("collide_{col_idx}"),
+                        "label": format!("[!{col_idx}] COLLIDE"),
+                        "kind": "collide",
+                        "point": to_gltf_pt(mid, scale),
+                        "pointB": to_gltf_pt(rel.point_b, scale),
+                        "cadPoint": mid,
+                        "value": rel.distance
+                    }));
+                }
+                RelationKind::NearGap => {
+                    gap_idx += 1;
+                    all_anchors_json.push(json!({
+                        "name": format!("gap_{gap_idx}"),
+                        "label": format!("GAP {:.2}mm", rel.distance),
+                        "kind": "gap",
+                        "point": to_gltf_pt(rel.point_a, scale),
+                        "pointB": to_gltf_pt(rel.point_b, scale),
+                        "cadPoint": rel.point_a,
+                        "cadPointB": rel.point_b,
+                        "value": rel.distance
+                    }));
+                }
+                _ => {}
+            }
+        }
     }
 
     // Pad BIN chunk with 0x00 to 4-byte alignment.
@@ -291,6 +704,23 @@ pub fn export_glb(items: &[RenderItem], unit_to_meters: f64) -> Vec<u8> {
             json!([{ "byteLength": bin.len() }]),
         );
     }
+
+    root.insert(
+        "extras".to_string(),
+        json!({
+            "ceros": {
+                "version": 1,
+                "unitToMeters": scale,
+                "bboxCad": if has_cad_pts {
+                    json!({ "min": cad_bb_min, "max": cad_bb_max })
+                } else {
+                    Value::Null
+                },
+                "freeCurves": free_curves_json,
+                "anchors": all_anchors_json
+            }
+        }),
+    );
 
     let mut json_bytes =
         serde_json::to_vec(&Value::Object(root)).expect("glTF JSON serialization must succeed");

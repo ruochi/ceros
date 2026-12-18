@@ -132,6 +132,45 @@ pub fn surface_normal_raw(s: &SurfaceData, u: f64, v: f64) -> Vec3 {
     normalize(c)
 }
 
+/// Exact analytical Mean curvature `H = (k1 + k2) / 2` and Gaussian curvature `K = k1 * k2`
+/// at `(u, v)` using the First & Second Fundamental Forms `(E, F, G)` and `(L, M, N)`.
+/// `sign` (`+1.0` or `-1.0`) accounts for outward face orientation in a B-Rep solid.
+pub fn surface_curvatures(s: &SurfaceData, u: f64, v: f64, sign: f64) -> [f32; 2] {
+    let d = surface_derivs(s, u, v, 2);
+    let su = d[1][0];
+    let sv = d[0][1];
+    let suu = d[2][0];
+    let suv = d[1][1];
+    let svv = d[0][2];
+
+    let c = cross(su, sv);
+    let c_len = length(c);
+    let scale_ref = (length(su) + length(sv)).max(1e-12);
+    if c_len <= 1e-10 * scale_ref * scale_ref {
+        return [0.0, 0.0];
+    }
+    let sg = if sign < 0.0 { -1.0 } else { 1.0 };
+    let n = [sg * c[0] / c_len, sg * c[1] / c_len, sg * c[2] / c_len];
+
+    let e_ff = su[0] * su[0] + su[1] * su[1] + su[2] * su[2];
+    let f_ff = su[0] * sv[0] + su[1] * sv[1] + su[2] * sv[2];
+    let g_ff = sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2];
+    let denom = e_ff * g_ff - f_ff * f_ff;
+    if denom <= 1e-16 {
+        return [0.0, 0.0];
+    }
+
+    let l_sf = suu[0] * n[0] + suu[1] * n[1] + suu[2] * n[2];
+    let m_sf = suv[0] * n[0] + suv[1] * n[1] + suv[2] * n[2];
+    let n_sf = svv[0] * n[0] + svv[1] * n[1] + svv[2] * n[2];
+
+    let gauss_k = (l_sf * n_sf - m_sf * m_sf) / denom;
+    let mean_h = (e_ff * n_sf - 2.0 * f_ff * m_sf + g_ff * l_sf) / (2.0 * denom);
+    let h32 = if mean_h.is_finite() { mean_h as f32 } else { 0.0 };
+    let k32 = if gauss_k.is_finite() { gauss_k as f32 } else { 0.0 };
+    [h32, k32]
+}
+
 #[inline]
 pub fn surface_domain_u(s: &SurfaceData) -> [f64; 2] {
     [s.knots_u[s.degree_u], s.knots_u[s.cv.len()]]
